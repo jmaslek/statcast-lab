@@ -163,6 +163,8 @@ All other stats — wOBA, wRC+, FIP, WAR, RE24, arsenal profiles, batted ball pr
 
 ## Roadmap
 
+See the [prop system implementation plan](docs/PROJECTIONS.md) for the current milestone, task checklist and validation criteria.
+
 - **MLB StatsAPI Integration** - Some events aren't present in the statcast data (like steals, or pickoffs etc).  Adding that would allow us to dive deeper.
 - **Custom xBA/xwOBA model** - Replace Statcast's black-box expected stats with our own model. The raw inputs (launch speed, launch angle) are already in our database; a 2D kernel regression or Bayesian model over historical batted ball outcomes would give us full control over the expected stats pipeline.
 - **Pitch sequencing / Markov models** - Model pitcher tendencies as count-dependent transition matrices between pitch types. Measure sequencing entropy (predictable vs. unpredictable pitchers).

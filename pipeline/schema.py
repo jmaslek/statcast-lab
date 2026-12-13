@@ -680,6 +680,35 @@ def create_materialized_views(client: clickhouse_connect.driver.Client) -> None:
     client.command(PLAYER_SEASON_PITCHING_MV_DDL)
 
 
+PITCHER_GAME_LOGS_DDL = """
+CREATE TABLE IF NOT EXISTS pitcher_game_logs (
+    game_pk UInt32,
+    game_date Date,
+    team_id UInt32,
+    opponent_id UInt32,
+    is_home UInt8,
+    pitcher_id UInt32,
+    pitch_hand Nullable(String),
+    strikeouts UInt16,
+    outs_recorded UInt16,
+    batters_faced Nullable(UInt16),
+    pitches_thrown Nullable(UInt16),
+    walks Nullable(UInt16),
+    hits Nullable(UInt16),
+    home_runs Nullable(UInt16),
+    earned_runs Nullable(UInt16),
+    shortened Bool,
+    suspended Bool,
+    early_exit Bool,
+    possible_opener Bool,
+    bulk_candidates Array(UInt32),
+    source_hash String,
+    loaded_at DateTime64(6, 'UTC') DEFAULT now64(6)
+) ENGINE = ReplacingMergeTree(loaded_at)
+ORDER BY (game_pk, is_home)
+"""
+
+
 def create_all_tables(client: clickhouse_connect.driver.Client) -> None:
     """Create all tables and materialized views in the database."""
     create_pitches_table(client)
@@ -696,3 +725,4 @@ def create_all_tables(client: clickhouse_connect.driver.Client) -> None:
     create_re_count_matrix_table(client)
     create_percentiles_table(client)
     create_plays_tables(client)
+    client.command(PITCHER_GAME_LOGS_DDL)

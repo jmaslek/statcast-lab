@@ -33,14 +33,17 @@ def fetch_schedule(start_date: date, end_date: date) -> list[dict]:
         game_date = date.fromisoformat(day["date"])
         for g in day.get("games", []):
             status = g.get("status", {}).get("statusCode", "")
-            if status != "F":
+            if status not in {"F", "FR"}:  # Includes games completed early due to rain.
                 continue
             away_team = g["teams"]["away"]["team"]
             home_team = g["teams"]["home"]["team"]
             games.append(
                 {
                     "game_pk": g["gamePk"],
-                    "game_date": game_date,
+                    # Suspended games may also be listed under their resumption date.
+                    "game_date": date.fromisoformat(g["officialDate"]) if g.get("officialDate") else game_date,
+                    "shortened": status == "FR",
+                    "suspended": bool(g.get("resumeDate") or g.get("resumedFrom")),
                     "away_team": away_team.get("abbreviation", "")
                     or away_team.get("name", "???"),
                     "home_team": home_team.get("abbreviation", "")
