@@ -164,6 +164,7 @@ def rate_glm(*groups, shrink_ratios=False):
     return model
 
 
+GLM_4A = ("recal", "pitch", "context", "putaway", "arsenal")
 MODELS = {
     "empirical-bf-binomial-v1": baseline,
     "trailing-poisson": trailing_poisson,
@@ -171,7 +172,9 @@ MODELS = {
     # Ablations (unshrunk recal/pitch/context; each 4A group alone) are recorded in docs/PROJECTIONS.md.
     "glm-shrunk-v1": rate_glm("recal", "pitch", "context", shrink_ratios=True),
     # Frozen 4A set, selected on 2024 and 2025 pooled.
-    "glm-4a-v1": rate_glm("recal", "pitch", "context", "putaway", "arsenal", shrink_ratios=True),
+    "glm-4a-v1": rate_glm(*GLM_4A, shrink_ratios=True),
+    # Frozen 4B set; needs lineup features, otherwise skipped. Ablations in docs/PROJECTIONS.md.
+    "glm-4b-v1": rate_glm(*GLM_4A, "lineup", "mix", shrink_ratios=True),
 }
 DIAGNOSTICS = {"diagnostic-oracle-bf": oracle_bf}
 
@@ -207,11 +210,17 @@ def _git_revision():
     return {"commit": run("rev-parse", "HEAD"), "dirty": bool(run("status", "--porcelain"))}
 
 
-def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout=False):
+def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout=False, lineup_mode="none"):
+    """lineup_mode records how pre_ matchup columns in logs were built: none, projected or actual."""
     check_holdout(end, allow_holdout)
     logs = logs.filter(pl.col("game_date") <= end).sort(KEY)
     features = build_features(logs, start, end)
-    models = {**MODELS, **(DIAGNOSTICS if diagnostics else {})}
+    models = {
+        name: m
+        for name, m in {**MODELS, **(DIAGNOSTICS if diagnostics else {})}.items()
+        # Only pre_ inputs can be absent; other GLM columns are derived from the base features.
+        if {c for c in getattr(m, "columns", []) if c.startswith("pre_")} <= set(features.columns)
+    }
 
     forecasts = []
     for month in features["game_date"].dt.truncate("1mo").unique().sort():
@@ -342,7 +351,9 @@ def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout
             "seed": seed,
             "holdout_start": str(HOLDOUT_START),
             "holdout_used": end >= HOLDOUT_START,
+            "lineup_mode": lineup_mode,
         },
+        "retrospective_upper_bound": lineup_mode == "actual",
         "primary_metric": "ranked_score (lower is better)",
         "baseline": BASELINE,
         "diagnostics": sorted(DIAGNOSTICS) if diagnostics else [],

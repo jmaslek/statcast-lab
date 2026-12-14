@@ -22,6 +22,10 @@ GROUPS = {
     "putaway": ["putaway_rate"],
     "velocity": ["fb_mph", "fb_velo_delta"],
     "arsenal": ["breaking_usage", "offspeed_usage", "ff_ivb", "extension", "release_spread"],
+    # 4B, from features.matchup
+    "lineup": ["pre_lineup_k_dev"],
+    "mix": ["pre_lineup_whiff_dev", "pre_mix_vulnerability"],
+    "interaction": ["pre_matchup_interaction"],
 }
 
 

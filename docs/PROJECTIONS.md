@@ -1,6 +1,6 @@
 # Statcast Lab prop system implementation plan
 
-**Current step — 4B, batter matchup features.** 4A is frozen as `glm-4a-v1`: a fold-fitted, shrunk binomial GLM that beats the beta-binomial baseline by 1.2% RPS in 2024 and 1.6% in 2025. Rolling pitch-level features beyond whiff, CSW and four-seam usage and velocity add little. The next gains should come from the opposing lineup and from workload. All seasons 2021–2026 are loaded, audited and reconciled. 2024 and 2025 are now used for selection; 2026 stays locked behind `--holdout`.
+**Current step — choose between 4D (workload) and 4C (hierarchical).** 4B is frozen as `glm-4b-v1`: the 4A model plus projected-lineup batter strikeout and whiff rates and the lineup's exposure to the pitcher's pitch mix. It beats `glm-4a-v1` by 0.0083 RPS pooled over 2024–2025 and the beta-binomial baseline by 2.0%. The pitch-type strength × weakness interaction adds nothing. Actual lineups would add another 0.005, so confirmed-lineup capture has measurable value. 2026 stays locked.
 
 **Ordering principle** — Build a probabilistic projection engine first. Odds, DFS and simulation consume its distributions. No sportsbook prices are used in training or model selection.
 
@@ -24,7 +24,7 @@ Pick the first unchecked item with its dependencies satisfied. Keep each change 
 | 3B | Walk-forward evaluation harness | 3 | Done |
 | 3C | Error decomposition, dispersion, warm start | 3B | Done |
 | 4A | Advanced pitcher features | 3C | Frozen as `glm-4a-v1`; EWMA and hand splits open |
-| 4B | Batter matchup features with projected lineups | 4A | |
+| 4B | Batter matchup features with projected lineups | 4A | Frozen as `glm-4b-v1` |
 | 4C | Hierarchical Bayesian PA strikeout model | 4B, with 4D | |
 | 4D | Workload, removal and joint simulation (outs) | 3C | |
 | 4E | Model comparison and ensemble | 4A–4D | |
@@ -253,12 +253,34 @@ Per-feature shrinkage (`glm-shrunk-v1`) fixed the small-sample problem on 2025: 
 
 ## 4B · Batter matchup features
 
-- [ ] Projected lineup. Historically, take the first nine distinct batters per team in order of `at_bat_index` from that team's most recent prior game against a starter of the same hand. Report actual-lineup results separately as an upper bound, never as a forecast. Live projected and confirmed lineups come from 0B.
-- [ ] Batter K% against the pitcher's hand, shrunk to league by batter PA.
-- [ ] Pitch-type vulnerability. Batter whiff per swing by pitch group, shrunk. Matchup score = Σ pitcher usage share × batter whiff by group. This captures a 45% slider pitcher facing poor slider hitters.
-- [ ] Weight lineup slots by expected PAs against the starter. Slots 1–3 see the starter more often than 7–9.
+`pipeline/projections/features/matchup.py`, enabled by `mlb props evaluate --lineups projected` (the default). Columns prefixed `pre_` must be pregame-legal and pass through `build_features`.
 
-**Done when** projected-lineup features improve RPS over 4A on the same folds, with the actual-lineup gap reported.
+- [x] Projected lineup: the first nine distinct batters by plate appearance order in the opponent's most recent earlier game against a starter of the same hand. `--lineups actual` uses the lineup that played and marks the run `retrospective_upper_bound`. Coverage is 9,712 of 9,714 starts in 2024–2025; projected and actual features correlate 0.85–0.91.
+- [x] Batter K% against the starter's hand over the prior 730 days, shrunk with 100 PA. Batter and pitcher whiff per swing by pitch group (fastball FF/SI/FC, breaking, offspeed), shrunk with 50 swings. Lineup slots weighted 3,3,3,3,3,2,2,2,2 by expected PAs against a starter.
+- [x] Mix exposure: Σ over groups of (pitcher usage − league usage) × batter whiff deviation, averaged over the lineup.
+- [x] Interaction: Σ usage × (pitcher's group whiff relative to his own mix level) × (batter's group whiff relative to his own level). An uncentered first version correlated −0.13 with K/BF because lineup regulars whiff less than league and the product inherited pitcher quality; centering fixed that.
+- [ ] Fit the batter and pitcher priors inside folds instead of fixed values.
+- [ ] Finer pitch types (four-seam vs sinker) or location only if a coarse interaction ever shows signal. It does not yet.
+
+### Results, 2024 and 2025 with history from 2022
+
+Split-half reliability in 2024 justified the attempt: batter whiff per swing by group r = 0.67–0.73, and 0.25–0.50 after removing the batter's overall level (fastball strongest). Pitcher fastball and breaking whiff rates are nearly unrelated (r = 0.04).
+
+| Paired RPS, pooled 2024–2025, 95% | Projected lineups | Actual lineups (upper bound) |
+|---|---|---|
+| + lineup K% and whiff vs `glm-4a-v1` | −0.0072 (−0.0101 to −0.0045) | −0.0121 (−0.0165 to −0.0079) |
+| + mix exposure vs lineup only | −0.0010 (−0.0018 to −0.0002) | −0.0017 (−0.0027 to −0.0007) |
+| + interaction vs mix | +0.0000 (−0.0000 to +0.0001) | +0.0000 (−0.0001 to +0.0002) |
+| Interaction alone vs `glm-4a-v1` | +0.0001 (−0.0000 to +0.0002) | +0.0000 (−0.0001 to +0.0002) |
+
+| `glm-4b-v1` | RPS | `glm-4a-v1` | Beta-binomial |
+|---|---:|---:|---:|
+| 2024 | 1.2499 | 1.2588 | 1.2742 |
+| 2025 | 1.2479 | 1.2555 | 1.2753 |
+
+- The team K% offset weight drops from about −0.05 to −0.11 once the lineup is known: the lineup replaces the team rate rather than adding to it.
+- Matchups are additive in this data. A lineup that whiffs, and one exposed to the pitch types a pitcher leans on, raise strikeouts; whether those pitch types are the pitcher's relative best adds nothing at three coarse groups.
+- Actual lineups beat projected by about 0.005 RPS, so 0B lineup capture is worth doing before 2027 forecasts.
 
 ## 4C · Hierarchical Bayesian PA model
 
@@ -332,3 +354,4 @@ The commands below use existing project tooling. The `mlb props audit` command i
 | 2026-12-13 | 0A and 1, 2021–2024 | Backfill finished. Audits complete for 2021–2024: every scheduled game present in pitches, plays and runners; no duplicate keys; 172–241 context mismatches and 28–37 unmatched plays per season; no join inflation. Starter reconciliation passed for all four seasons (4,856–4,860 starts; only mid-PA flags, 28–36 per season). | Use 2022+ history by default. |
 | 2026-12-13 | 4A | Per-feature shrinkage accepted. Added 18 pitch metrics to the history query (feature version starter-v2) and five groups. Put-away and arsenal accepted on 2024 and 2025 pooled; swinging strike and command rejected; velocity neutral. Frozen `glm-4a-v1`: RPS 1.2588 (2024) and 1.2555 (2025) against 1.2742 and 1.2753. 82 tests passed and Ruff clean. | 4B projected lineups and batter features. |
 | 2026-12-13 | 0A and 1, 2026 | Backfill confirmed finished (no loader running). 2026 coverage only, no model scoring: all 2,429 scheduled games in pitches, plays and runners; no duplicate keys; 149 context mismatches; 40 unmatched plays; no join inflation. 4,858 starters reconciled, 24 mid-PA flags. Holdout confirmed eligible. | 4B. |
+| 2026-12-13 | 4B | Matchup features with projected and actual lineups, centered interaction after an uncentered version tracked pitcher quality. Lineup and mix exposure accepted, interaction rejected; frozen `glm-4b-v1` RPS 1.2499 (2024) and 1.2479 (2025). `--lineups projected` is now the default. 87 tests passed and Ruff clean. | Decide 4D vs 4C; fit 4B priors in folds. |

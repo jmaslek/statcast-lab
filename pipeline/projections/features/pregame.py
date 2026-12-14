@@ -136,7 +136,9 @@ def build_features(logs, start, end, *, window=10, team_window=30, prior_bf=100)
     if start > end or min(window, team_window, prior_bf) <= 0:
         raise ValueError("Invalid date range, window or shrinkage weight")
     logs = logs.sort("game_date", "game_pk", "pitcher_id")
-    targets = logs.filter(pl.col("game_date").is_between(start, end)).select(IDENTITY)
+    # Columns prefixed pre_ must be known before the game (e.g. features.matchup); they pass through.
+    pregame = [c for c in logs.columns if c.startswith("pre_")]
+    targets = logs.filter(pl.col("game_date").is_between(start, end)).select(*IDENTITY, *pregame)
     if targets.is_empty():
         raise ValueError("No starts in the requested range")
     if logs.select("game_pk", "pitcher_id").is_duplicated().any():

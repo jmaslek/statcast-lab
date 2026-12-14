@@ -81,3 +81,18 @@ def test_concentration_fit_detects_overdispersion():
     assert wide is not None and wide < 100
     # Constant true rates still leave estimation noise in p, so expect a much wider fit, not None.
     assert tight is None or tight > 3 * wide
+
+
+def test_lineup_models_run_only_with_pregame_columns(tmp_path):
+    rows = [start(i, i, pitcher=10 + i % 3, k=i % 9) for i in range(1, 28)]
+    plain = evaluate(logs(rows), date(2025, 4, 5), date(2025, 4, 20), tmp_path / "a")
+    assert "glm-4b-v1" not in plain["forecast_by_model"]
+    assert plain["forecast_by_model"]["glm-4a-v1"] > 0
+    assert plain["manifest"]["lineup_mode"] == "none"
+    with_lineups = logs(rows).with_columns(
+        pl.Series(name, [0.1 * (i % 5) for i in range(27)])
+        for name in ("pre_lineup_k_dev", "pre_lineup_whiff_dev", "pre_mix_vulnerability", "pre_matchup_interaction")
+    )
+    report = evaluate(with_lineups, date(2025, 4, 5), date(2025, 4, 20), tmp_path / "b", lineup_mode="actual")
+    assert report["forecast_by_model"]["glm-4b-v1"] > 0
+    assert report["retrospective_upper_bound"]

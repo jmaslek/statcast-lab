@@ -157,7 +157,9 @@ def replay_starts(start, end, output, history_start, holdout):
 @click.option("--history-start", type=click.DateTime(formats=["%Y-%m-%d"]), help="Earliest date allowed in the training history.")
 @click.option("--no-diagnostics", is_flag=True, help="Skip the realized-BF diagnostic.")
 @click.option("--holdout", is_flag=True, help="Allow the reserved holdout season. Final frozen evaluation only.")
-def evaluate_models(start, end, output, history_start, no_diagnostics, holdout):
+@click.option("--lineups", type=click.Choice(["none", "projected", "actual"]), default="projected",
+              help="Add opposing-lineup matchup features. 'actual' uses realized lineups: an upper bound, not a forecast.")
+def evaluate_models(start, end, output, history_start, no_diagnostics, holdout, lineups):
     """Compare strikeout distributions on identical starts with monthly walk-forward folds."""
     from pathlib import Path
 
@@ -170,11 +172,15 @@ def evaluate_models(start, end, output, history_start, no_diagnostics, holdout):
             raise click.UsageError("History must begin on or before the first evaluation date.")
         with get_client() as client:
             logs = load_history(client, end.date())
+            if lineups != "none":
+                from pipeline.projections.features.matchup import add_matchup_features, load_matchup_inputs
+
+                logs = add_matchup_features(logs, load_matchup_inputs(client, end.date()), lineups)
         if history_start:
             logs = logs.filter(logs["game_date"] >= history_start.date())
         report = evaluate(
             logs, start.date(), end.date(), Path(output),
-            diagnostics=not no_diagnostics, allow_holdout=holdout,
+            diagnostics=not no_diagnostics, allow_holdout=holdout, lineup_mode=lineups,
         )
     except (ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
