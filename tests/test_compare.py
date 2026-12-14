@@ -107,3 +107,12 @@ def test_outs_target(tmp_path):
     assert {"brier_12_plus", "brier_21_plus"} <= set(report["summary"][0])
     scores = pl.read_parquet(tmp_path / "o" / "scores.parquet")
     assert scores["outs_recorded"].min() >= 12
+
+
+def test_debut_starts_are_excluded_and_counted(tmp_path):
+    rows = [start(i, i, pitcher=10 + i % 3, k=i % 9) for i in range(1, 28)]
+    rows.append(start(99, 15, pitcher=77))  # debut inside the window
+    report = evaluate(logs(rows), date(2025, 4, 5), date(2025, 4, 20), tmp_path / "d")
+    assert report["excluded_no_prior_start"] == 1
+    forecasts = pl.read_parquet(tmp_path / "d" / "forecasts.parquet")
+    assert 77 not in forecasts["pitcher_id"].to_list()

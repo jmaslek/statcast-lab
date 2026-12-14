@@ -25,7 +25,7 @@ from pipeline.projections.evaluation.replay import (
     predict,
     ranked_score,
 )
-from pipeline.projections.features.pregame import VERSION, build_features
+from pipeline.projections.features.pregame import VERSION, build_features, forecastable
 from pipeline.projections.models import glm, workload as bf_model
 
 HOLDOUT_START = date(2026, 1, 1)
@@ -86,7 +86,8 @@ def training_frame(logs, fold_start):
     if train.is_empty():
         return None
     try:
-        feats = build_features(train, train["game_date"].min(), fold_start - timedelta(days=1))
+        # Fit on the same population we forecast.
+        feats = forecastable(build_features(train, train["game_date"].min(), fold_start - timedelta(days=1)))
     except ValueError:
         return None
     rows = (
@@ -299,7 +300,10 @@ def evaluate(
     MODELS, DIAGNOSTICS = spec["models"], spec["diagnostics"]
     check_holdout(end, allow_holdout)
     logs = logs.filter(pl.col("game_date") <= end).sort(KEY)
-    features = build_features(logs, start, end)
+    scheduled = build_features(logs, start, end)
+    features = forecastable(scheduled)
+    if features.is_empty():
+        raise ValueError("No forecastable starts: every pitcher in range lacks an earlier start")
     models = {
         name: m
         for name, m in {**MODELS, **(DIAGNOSTICS if diagnostics else {})}.items()
@@ -445,7 +449,8 @@ def evaluate(
         "target": target,
         "baseline": BASELINE,
         "diagnostics": sorted(DIAGNOSTICS) if diagnostics else [],
-        "scheduled_sample": features.height,
+        "scheduled_sample": scheduled.height,
+        "excluded_no_prior_start": scheduled.height - features.height,
         "forecast_by_model": attempted,
         "common_starts": common.height,
         "glm_coefficients_by_fold": {

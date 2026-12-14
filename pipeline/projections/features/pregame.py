@@ -43,6 +43,13 @@ PITCH_METRICS = [
 SWINGS = "('swinging_strike','swinging_strike_blocked','foul','foul_tip','hit_into_play','hit_into_play_no_out','hit_into_play_score')"
 
 
+def forecastable(features):
+    """Starts we forecast: the pitcher has at least one earlier eligible start in the history.
+    Debut and no-history starts (call-ups, openers, spot starts) are excluded by policy:
+    with no workload history the forecasts were biased high (2024-25: 13.8 outs forecast, 10.8 actual)."""
+    return features.filter(pl.col("prior_starts") > 0)
+
+
 def pregame_snapshot(scheduled_at: datetime, revisions: list[dict]) -> dict:
     """Resolve full-state updates for a single team/game at a known schedule cutoff."""
     if scheduled_at.utcoffset() is None:

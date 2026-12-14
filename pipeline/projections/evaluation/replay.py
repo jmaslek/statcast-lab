@@ -11,7 +11,7 @@ from itertools import accumulate
 
 import polars as pl
 
-from pipeline.projections.features.pregame import VERSION, build_features
+from pipeline.projections.features.pregame import VERSION, build_features, forecastable
 
 KEY = ["game_date", "game_pk", "pitcher_id"]
 BF_PRIOR_STARTS = 3
@@ -172,7 +172,10 @@ def paired_interval(paired, seed, a="absolute_error", b="trailing_error"):
 
 def replay(logs, start, end, path):
     logs = logs.filter(pl.col("game_date") <= end).sort(KEY)
-    features = build_features(logs, start, end)
+    scheduled = build_features(logs, start, end)
+    features = forecastable(scheduled)
+    if features.is_empty():
+        raise ValueError("No forecastable starts: every pitcher in range lacks an earlier start")
     predictions = predict(features, logs)
     scored = score(predictions, logs.select(*KEY, "strikeouts"))
     paired = scored.drop_nulls("trailing_error")
@@ -220,7 +223,8 @@ def replay(logs, start, end, path):
         "start": str(start),
         "end": str(end),
         "bf_prior_starts": BF_PRIOR_STARTS,
-        "scheduled_sample": features.height,
+        "scheduled_sample": scheduled.height,
+        "excluded_no_prior_start": scheduled.height - features.height,
         "predicted": predictions.height,
         "skipped_no_history": features.height - predictions.height,
         "paired": paired.height,
