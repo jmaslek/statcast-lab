@@ -160,7 +160,9 @@ def replay_starts(start, end, output, history_start, holdout):
 @click.option("--lineups", type=click.Choice(["none", "projected", "actual"]), default="projected",
               help="Add opposing-lineup matchup features. 'actual' uses realized lineups: an upper bound, not a forecast.")
 @click.option("--target", type=click.Choice(["strikeouts", "outs"]), default="strikeouts")
-def evaluate_models(start, end, output, history_start, no_diagnostics, holdout, lineups, target):
+@click.option("--sim-events", type=click.Path(exists=True, dir_okay=False),
+              help="Starter PA export from `mlb props starts --events`; adds the PA simulation model.")
+def evaluate_models(start, end, output, history_start, no_diagnostics, holdout, lineups, target, sim_events):
     """Compare strikeout distributions on identical starts with monthly walk-forward folds."""
     from pathlib import Path
 
@@ -179,9 +181,17 @@ def evaluate_models(start, end, output, history_start, no_diagnostics, holdout, 
                 logs = add_matchup_features(logs, load_matchup_inputs(client, end.date()), lineups)
         if history_start:
             logs = logs.filter(logs["game_date"] >= history_start.date())
+        extra = None
+        if sim_events:
+            import polars as pl
+
+            from pipeline.projections.evaluation.compare import sim_model
+
+            extra = {"sim-pa-v1": sim_model(pl.read_parquet(sim_events), target)}
         report = evaluate(
             logs, start.date(), end.date(), Path(output),
             diagnostics=not no_diagnostics, allow_holdout=holdout, lineup_mode=lineups, target=target,
+            extra_models=extra,
         )
     except (ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc

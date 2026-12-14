@@ -26,7 +26,7 @@ from pipeline.projections.evaluation.replay import (
     ranked_score,
 )
 from pipeline.projections.features.pregame import VERSION, build_features, forecastable
-from pipeline.projections.models import glm, workload as bf_model
+from pipeline.projections.models import glm, simulate as sim, workload as bf_model
 
 HOLDOUT_START = date(2026, 1, 1)
 BASELINE = "beta-binomial-v1"  # accepted in 3C; paired intervals compare against it
@@ -139,7 +139,8 @@ def rate_glm(*groups, shrink_ratios=False, workload=False):
     """Beta-binomial mixture whose rate comes from a fold-fitted binomial GLM over the given feature groups."""
     columns = [col for g in groups for col in glm.GROUPS[g]]
 
-    def model(features, logs, fold_start):
+    def fit(features, logs, fold_start):
+        """Per-start K-per-BF rates for the fold, plus the fitted pieces. Shared with the simulator."""
         rows = glm.design(features.drop_nulls("league_k_rate"))
         train = training_frame(logs, fold_start)
         c, beta, prior = None, np.zeros(len(columns) + 1), {}
@@ -153,6 +154,11 @@ def rate_glm(*groups, shrink_ratios=False, workload=False):
                 list(zip(train["strikeouts"], train["batters_faced"], rates(train).tolist()))
             )
         p = dict(zip(rows.select(KEY).iter_rows(), rates(rows).tolist()))
+        return dict(rows=rows, train=train, p=p, concentration=c, beta=beta, prior=prior)
+
+    def model(features, logs, fold_start):
+        f = fit(features, logs, fold_start)
+        rows, train, p, c = f["rows"], f["train"], f["p"], f["concentration"]
         weights = None
         if workload and train is not None:
             mean_bf, residuals, _ = bf_model.fit_bf(train)
@@ -163,12 +169,12 @@ def rate_glm(*groups, shrink_ratios=False, workload=False):
         ).select(*KEY, "pmf")
         return out.with_columns(
             pl.lit(c, dtype=pl.Float64).alias("concentration"),
-            pl.Series("coefficients", [beta.tolist()] * out.height, dtype=pl.List(pl.Float64)),
-            pl.lit(json.dumps({f: m for f, (_, m) in prior.items()})).alias("prior_weights"),
+            pl.Series("coefficients", [f["beta"].tolist()] * out.height, dtype=pl.List(pl.Float64)),
+            pl.lit(json.dumps({g: m for g, (_, m) in f["prior"].items()})).alias("prior_weights"),
         )
 
     model.columns = ["intercept", *columns]
-
+    model.fit = fit
     return model
 
 
@@ -248,6 +254,34 @@ def outs_fitted(features, logs, fold_start):
 
 OUTS_BASELINE = "outs-trailing-empirical-v1"
 OUTS_MODELS = {OUTS_BASELINE: outs_trailing, "outs-fitted-v3": outs_fitted}
+SIM_RATE_MODEL = "glm-4b+bf+ramp-v1"
+SIM_CHUNK = 200
+
+
+def sim_model(events, target, n_draws=2000):
+    """Joint PA simulation; returns the strikeout or outs marginal. events: starter PA export."""
+    pa = sim.pa_rows(events)
+
+    def model(features, logs, fold_start):
+        f = MODELS[SIM_RATE_MODEL].fit(features, logs, fold_start)
+        if f["train"] is None:
+            raise ValueError("No training starts for the simulator")
+        train = f["train"]
+        fitted = sim.fit(pa.join(train.select(sim.GAME_KEY), on=sim.GAME_KEY), train)
+        rows = f["rows"]
+        high = 30 if target == "strikeouts" else MAX_OUTS
+        pmfs = []
+        for i in range(0, rows.height, SIM_CHUNK):
+            chunk = rows.slice(i, SIM_CHUNK)
+            p = [f["p"][key] for key in chunk.select(KEY).iter_rows()]
+            seed = int(fold_start.strftime("%Y%m%d")) * 1000 + i // SIM_CHUNK
+            draws = sim.simulate(chunk, p, f["concentration"], fitted, n_draws, seed)
+            pmfs.extend(sim.to_pmf(draws["k" if target == "strikeouts" else "outs"], high).tolist())
+        return rows.select(KEY).with_columns(pl.Series("pmf", pmfs, dtype=pl.List(pl.Float64)))
+
+    return model
+
+
 TARGETS = {
     "strikeouts": dict(
         column="strikeouts", baseline=BASELINE, thresholds=THRESHOLDS, models=MODELS, diagnostics=DIAGNOSTICS
@@ -292,13 +326,13 @@ def _git_revision():
 
 def evaluate(
     logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout=False, lineup_mode="none",
-    target="strikeouts",
+    target="strikeouts", extra_models=None,
 ):
     """lineup_mode records how pre_ matchup columns in logs were built: none, projected or actual.
     target: strikeouts or outs (outs_recorded)."""
     spec = TARGETS[target]
     y, BASELINE, THRESHOLDS = spec["column"], spec["baseline"], spec["thresholds"]
-    MODELS, DIAGNOSTICS = spec["models"], spec["diagnostics"]
+    MODELS, DIAGNOSTICS = {**spec["models"], **(extra_models or {})}, spec["diagnostics"]
     check_holdout(end, allow_holdout)
     logs = logs.filter(pl.col("game_date") <= end).sort(KEY)
     scheduled = build_features(logs, start, end)
