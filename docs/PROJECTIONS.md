@@ -1,6 +1,6 @@
 # Statcast Lab prop system implementation plan
 
-**Current step — 4D, workload.** The best strikeout model is `glm-4b+bf-v1`: the 4B rate model with a fitted batters-faced distribution. RPS 1.2440 (2024) and 1.2417 (2025), 2.7% better than the original replay. Knowing the actual BF would still be worth about 0.033 more RPS. Next: an outs baseline, then the PA-level removal model and simulation. 2026 stays locked.
+**Current step — 4D, removal model.** Strikeouts: `glm-4b+bf-v2`, RPS 1.2420 (2024) and 1.2433 (2025), about 2.7% better than the original replay. Outs: `outs-fitted-v2`, RPS 2.0450 and 2.0117, 5.4–5.7% better than the trailing empirical baseline, with log score +0.26 to +0.34. Next: the PA-level removal hazard and joint K–outs simulation, judged against both. 2026 stays locked; the owner chose to score it once at the end.
 
 **Ordering principle** — Build a probabilistic projection engine first. Odds, DFS and simulation consume its distributions. No sportsbook prices are used in training or model selection.
 
@@ -26,7 +26,7 @@ Pick the first unchecked item with its dependencies satisfied. Keep each change 
 | 4A | Advanced pitcher features | 3C | Frozen as `glm-4a-v1`; EWMA and hand splits open |
 | 4B | Batter matchup features with projected lineups | 4A | Frozen as `glm-4b-v1` |
 | 4C | Hierarchical Bayesian PA strikeout model | 4B, with 4D | |
-| 4D | Workload, removal and joint simulation (outs) | 3C | In progress: fitted BF distribution accepted |
+| 4D | Workload, removal and joint simulation (outs) | 3C | In progress: fitted BF and outs distributions accepted |
 | 4E | Model comparison and ensemble | 4A–4D | |
 | 5 | Fair prices and paper settlement | 0B and 4E | |
 | 6 | Daily Props page and prospective evaluation | 5 | |
@@ -293,7 +293,8 @@ Split-half reliability in 2024 justified the attempt: batter whiff per swing by 
 ## 4D · Workload, removal and joint simulation
 
 - [x] Fitted BF distribution for strikeouts (`pipeline/projections/models/workload.py`). Ridge regression for mean BF, fitted per fold, on trailing BF and pitches, last start's BF and pitches, starts so far this season (0 if the last start was in an earlier season), rest days, prior starts, K and walk rates and home. The shape is the training fold's empirical residuals shifted to each start's mean, so short starts keep their real frequency. Used by `glm-4b+bf-v1`.
-- [ ] Trailing empirical outs distribution as the outs baseline, scored in `evaluate`.
+- [x] Trailing empirical outs distribution as the outs baseline: `mlb props evaluate --target outs`, model `outs-trailing-empirical-v1` (last ten starts plus three pseudo-starts at the earlier-days league distribution). Brier thresholds 12–21 outs.
+- [x] Fitted outs distribution, `outs-fitted-v2`: the same ridge mean and residual method as BF. Version 2 for both workload models draws residuals from the training starts in the same predicted-mean decile and adds day of year.
 - [ ] Removal hazard after each PA from pitch count, times through the order, score, outs, rest and recent workload. Distinguish game endings from manager removals.
 - [ ] Sequential simulation with PA outcomes from 4B/4C, updating lineup slot, count, outs and runners. Document approximations for substitutions, injuries and unusual endings.
 - [ ] Save joint draws or a seed and model bundle for K, outs, BF and pitches. Check impossible states, convergence across seeds, short-start frequency, marginal calibration and K–outs dependence.
@@ -316,6 +317,19 @@ Log score improves by −0.0002 to +0.0056 pooled, so that interval includes zer
 | `glm-4a-v1` pitcher features | 1.2588 | 1.2555 |
 | `glm-4b-v1` + lineup and mix | 1.2499 | 1.2479 |
 | `glm-4b+bf-v1` + fitted BF | 1.2440 | 1.2417 |
+| `glm-4b+bf-v2` decile residuals | 1.2420 | 1.2433 |
+
+### Outs, 2024 and 2025 with history from 2022
+
+| Model | 2024 RPS | 2025 RPS | 2024 log | 2025 log | MAE 2024 / 2025 |
+|---|---:|---:|---:|---:|---|
+| `outs-trailing-empirical-v1` | 2.1605 | 2.1334 | −2.840 | −2.807 | 2.97 / 2.92 |
+| Fitted v1, one residual pool | 2.0703 | 2.0317 | −2.712 | −2.695 | 2.87 / 2.81 |
+| `outs-fitted-v2`, decile residuals | 2.0450 | 2.0117 | −2.528 | −2.506 | 2.86 / 2.81 |
+
+- Starter outs did not drift: 15.4–15.7 per start in every season 2022–2025. v1 was biased by month (−0.4 in March, +0.4 to +0.6 in September) and borrowed the long right tail of short-outing starts for deep-outing ones; 16+ outs forecasts of 50–60% came in at 48%.
+- v2 against v1, pooled: RPS −0.0283 to −0.0171 and log score +0.17 to +0.20. 16+ outs at 55% forecast now land at 51% (2024) and 52% (2025). Monthly bias is −0.1 to +0.4.
+- For strikeouts the v2 workload change is neutral (pooled RPS −0.0017 to +0.0012). One workload method serves both targets.
 
 ## 4E · Model comparison and ensemble
 
@@ -374,3 +388,4 @@ The commands below use existing project tooling. The `mlb props audit` command i
 | 2026-12-13 | 0A and 1, 2026 | Backfill confirmed finished (no loader running). 2026 coverage only, no model scoring: all 2,429 scheduled games in pitches, plays and runners; no duplicate keys; 149 context mismatches; 40 unmatched plays; no join inflation. 4,858 starters reconciled, 24 mid-PA flags. Holdout confirmed eligible. | 4B. |
 | 2026-12-13 | 4B | Matchup features with projected and actual lineups, centered interaction after an uncentered version tracked pitcher quality. Lineup and mix exposure accepted, interaction rejected; frozen `glm-4b-v1` RPS 1.2499 (2024) and 1.2479 (2025). `--lineups projected` is now the default. 87 tests passed and Ruff clean. | Decide 4D vs 4C; fit 4B priors in folds. |
 | 2026-12-13 | 4D | Added last-start and season-start-number features and a fold-fitted BF distribution. `glm-4b+bf-v1` beats `glm-4b-v1` by 0.0060 RPS pooled (−0.0097 to −0.0022). 88 tests passed and Ruff clean. | Outs baseline, then removal hazard and simulation. |
+| 2026-12-13 | 4D outs | `evaluate --target outs` with a trailing empirical baseline and fitted outs. Decile-conditional residuals and day of year fixed outs calibration (v2). `outs-fitted-v2` beats the trailing baseline by 0.097–0.142 RPS (2024) and 0.102–0.142 (2025). Owner kept 2026 locked until one final scoring. 89 tests passed and Ruff clean. | Removal hazard and joint simulation. |

@@ -90,7 +90,7 @@ def training_frame(logs, fold_start):
     except ValueError:
         return None
     rows = (
-        feats.join(train.select(*KEY, "strikeouts", "batters_faced"), on=KEY)
+        feats.join(train.select(*KEY, "strikeouts", "batters_faced", "outs_recorded"), on=KEY)
         .drop_nulls(["league_k_rate", "batters_faced", "strikeouts"])
         .filter(pl.col("batters_faced") > 0)
     )
@@ -156,7 +156,7 @@ def rate_glm(*groups, shrink_ratios=False, workload=False):
         if workload and train is not None:
             mean_bf, residuals, _ = bf_model.fit_bf(train)
             bf = dict(zip(rows.select(KEY).iter_rows(), mean_bf(rows).tolist()))
-            weights = lambda r: bf_model.bf_weights(bf[tuple(r[k] for k in KEY)], residuals)  # noqa: E731
+            weights = lambda r: bf_model.bf_weights(bf[(m := tuple(r[k] for k in KEY))], residuals(bf[m]))  # noqa: E731
         out = predict(
             features, logs, c, rate=lambda r: p[tuple(r[k] for k in KEY)], workload=weights
         ).select(*KEY, "pmf")
@@ -183,12 +183,81 @@ MODELS = {
     # Frozen 4B set; needs lineup features, otherwise skipped. Ablations in docs/PROJECTIONS.md.
     "glm-4b-v1": rate_glm(*GLM_4A, "lineup", "mix", shrink_ratios=True),
     # 4D: fitted BF mean with empirical residual shape instead of the pitcher's last ten BF.
-    "glm-4b+bf-v1": rate_glm(*GLM_4A, "lineup", "mix", shrink_ratios=True, workload=True),
+    "glm-4b+bf-v2": rate_glm(*GLM_4A, "lineup", "mix", shrink_ratios=True, workload=True),
 }
 DIAGNOSTICS = {"diagnostic-oracle-bf": oracle_bf}
 
+MAX_OUTS = 27
+OUTS_PRIOR_STARTS = 3
 
-def pmf_scores(pmf, k, u):
+
+def _histogram_frame(features, pmfs):
+    return pl.DataFrame(
+        [{**dict(zip(KEY, k)), "pmf": p} for k, p in pmfs],
+        schema={**features.select(KEY).schema, "pmf": pl.List(pl.Float64)},
+    )
+
+
+def outs_trailing(features, logs, fold_start):
+    """Outs from the pitcher's last ten eligible starts plus three pseudo-starts at the league
+    distribution of earlier days, updated daily. The outs analogue of the original K baseline."""
+    history = (
+        logs.filter(~pl.col("suspended").cast(pl.Boolean))
+        .drop_nulls("outs_recorded")
+        .sort("game_date")
+        .select("game_date", "outs_recorded")
+        .iter_rows()
+    )
+    by_game = {
+        (g, p): o for g, p, o in logs.select("game_pk", "pitcher_id", "outs_recorded").iter_rows()
+    }
+    league = np.zeros(MAX_OUTS + 1)
+    prev = next(history, None)
+    pmfs = []
+    for row in features.sort(KEY).select(*KEY, "history_game_ids").iter_rows(named=True):
+        while prev is not None and prev[0] < row["game_date"]:
+            league[min(prev[1], MAX_OUTS)] += 1
+            prev = next(history, None)
+        if not league.any():
+            continue
+        counts = np.zeros(MAX_OUTS + 1)
+        for g in row["history_game_ids"]:
+            o = by_game.get((g, row["pitcher_id"]))
+            if o is not None:
+                counts[min(o, MAX_OUTS)] += 1
+        pmf = (counts + OUTS_PRIOR_STARTS * league / league.sum()) / (counts.sum() + OUTS_PRIOR_STARTS)
+        pmfs.append((tuple(row[k] for k in KEY), pmf.tolist()))
+    return _histogram_frame(features, pmfs)
+
+
+def outs_fitted(features, logs, fold_start):
+    """Ridge-regression mean outs per fold with the training fold's empirical residuals."""
+    train = training_frame(logs, fold_start)
+    if train is None or train.drop_nulls("outs_recorded").height < glm.MIN_TRAIN:
+        return outs_trailing(features, logs, fold_start)  # same fallback rule as the GLM
+    mean, residuals, _ = bf_model.fit_bf(train, target="outs_recorded")
+    pmfs = []
+    for key, m in zip(features.select(KEY).iter_rows(), mean(features).tolist()):
+        w = bf_model.bf_weights(m, residuals(m), low=0, high=MAX_OUTS)
+        total = sum(w.values())
+        pmfs.append((key, [w.get(i, 0) / total for i in range(MAX_OUTS + 1)]))
+    return _histogram_frame(features, pmfs)
+
+
+OUTS_BASELINE = "outs-trailing-empirical-v1"
+OUTS_MODELS = {OUTS_BASELINE: outs_trailing, "outs-fitted-v2": outs_fitted}
+TARGETS = {
+    "strikeouts": dict(
+        column="strikeouts", baseline=BASELINE, thresholds=THRESHOLDS, models=MODELS, diagnostics=DIAGNOSTICS
+    ),
+    # Thresholds 12 through 21 outs are 4.0 through 7.0 innings (lines 11.5 through 20.5).
+    "outs": dict(
+        column="outs_recorded", baseline=OUTS_BASELINE, thresholds=range(12, 22), models=OUTS_MODELS, diagnostics={}
+    ),
+}
+
+
+def pmf_scores(pmf, k, u, thresholds=THRESHOLDS):
     cdf = list(accumulate(pmf))
 
     def F(x):
@@ -197,13 +266,13 @@ def pmf_scores(pmf, k, u):
     mass = pmf[k] if k < len(pmf) else 0.0
     quantile = lambda q: next((i for i, x in enumerate(cdf) if x >= q), len(cdf))  # noqa: E731
     return {
-        "expected_k": sum(i * p for i, p in enumerate(pmf)),
+        "expected": sum(i * p for i, p in enumerate(pmf)),
         "ranked_score": ranked_score(pmf, k),
         "log_score": math.log(max(mass, LOG_FLOOR)),
         "zero_mass": mass <= 0,
         "pit": F(k - 1) + u * (F(k) - F(k - 1)),
         "covered_80": quantile(0.1) <= k <= quantile(0.9),
-        **{f"p_{t}_plus": 1 - F(t - 1) for t in THRESHOLDS},
+        **{f"p_{t}_plus": 1 - F(t - 1) for t in thresholds},
     }
 
 
@@ -219,8 +288,15 @@ def _git_revision():
     return {"commit": run("rev-parse", "HEAD"), "dirty": bool(run("status", "--porcelain"))}
 
 
-def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout=False, lineup_mode="none"):
-    """lineup_mode records how pre_ matchup columns in logs were built: none, projected or actual."""
+def evaluate(
+    logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout=False, lineup_mode="none",
+    target="strikeouts",
+):
+    """lineup_mode records how pre_ matchup columns in logs were built: none, projected or actual.
+    target: strikeouts or outs (outs_recorded)."""
+    spec = TARGETS[target]
+    y, BASELINE, THRESHOLDS = spec["column"], spec["baseline"], spec["thresholds"]
+    MODELS, DIAGNOSTICS = spec["models"], spec["diagnostics"]
     check_holdout(end, allow_holdout)
     logs = logs.filter(pl.col("game_date") <= end).sort(KEY)
     features = build_features(logs, start, end)
@@ -242,6 +318,8 @@ def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout
             forecasts.append(
                 out.with_columns(pl.lit(name).alias("model"), pl.lit(month).alias("fold"))
             )
+    if not forecasts:
+        raise ValueError("No model produced forecasts for this range")
     forecasts = pl.concat(forecasts, how="diagonal_relaxed")
 
     attempted = {name: forecasts.filter(pl.col("model") == name).height for name in models}
@@ -256,17 +334,17 @@ def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout
     common = common.with_columns(pl.Series("u", [rng.random() for _ in range(common.height)]))
     labelled = (
         forecasts.join(common, on=KEY)
-        .join(logs.select(*KEY, "strikeouts"), on=KEY, validate="m:1")
+        .join(logs.select(*KEY, y).drop_nulls(y), on=KEY, validate="m:1")
         .join(features.select(*KEY, "prior_starts"), on=KEY)
         .sort("model", *KEY)
     )
     if labelled.is_empty():
         raise ValueError("No start was forecast by every model")
     metrics = pl.DataFrame(
-        [pmf_scores(p, k, u) for p, k, u in labelled.select("pmf", "strikeouts", "u").iter_rows()]
+        [pmf_scores(p, k, u, THRESHOLDS) for p, k, u in labelled.select("pmf", y, "u").iter_rows()]
     )
     scored = pl.concat([labelled.drop("pmf", "u", "coefficients", "prior_weights", strict=False), metrics], how="horizontal").with_columns(
-        (pl.col("expected_k") - pl.col("strikeouts")).abs().alias("absolute_error"),
+        (pl.col("expected") - pl.col(y)).abs().alias("absolute_error"),
         pl.col("game_date").dt.year().alias("season"),
         pl.col("prior_starts")
         .cut([0, 4, 9], labels=["0", "1-4", "5-9", "10 (full window)"])
@@ -277,7 +355,7 @@ def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout
 
     c = pl.col
     brier = [
-        (c(f"p_{t}_plus") - (c("strikeouts") >= t).cast(pl.Float64)).pow(2).mean().alias(f"brier_{t}_plus")
+        (c(f"p_{t}_plus") - (c(y) >= t).cast(pl.Float64)).pow(2).mean().alias(f"brier_{t}_plus")
         for t in THRESHOLDS
     ]
     summary_aggs = [
@@ -312,7 +390,7 @@ def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout
             .agg(
                 pl.len().alias("n"),
                 c(f"p_{t}_plus").mean().alias("forecast"),
-                (c("strikeouts") >= t).mean().alias("observed"),
+                (c(y) >= t).mean().alias("observed"),
             )
             .with_columns(pl.lit(t).alias("threshold"))
             for t in THRESHOLDS
@@ -364,6 +442,7 @@ def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout
         },
         "retrospective_upper_bound": lineup_mode == "actual",
         "primary_metric": "ranked_score (lower is better)",
+        "target": target,
         "baseline": BASELINE,
         "diagnostics": sorted(DIAGNOSTICS) if diagnostics else [],
         "scheduled_sample": features.height,
@@ -399,7 +478,9 @@ def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout
             .agg(pl.col("concentration").first())
             .sort("fold")
             .iter_rows()
-        },
+        }
+        if "concentration" in forecasts.columns
+        else {},
         "summary": summary.to_dicts(),
         "paired_vs_baseline": paired,
         "coverage_note": "central 80% interval of a discrete distribution; expect above 0.80",

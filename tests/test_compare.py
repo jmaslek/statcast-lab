@@ -10,7 +10,7 @@ from tests.test_pregame import start
 
 def test_pmf_scores():
     s = pmf_scores([0.25, 0.5, 0.25], 1, 0.5)
-    assert s["expected_k"] == pytest.approx(1)
+    assert s["expected"] == pytest.approx(1)
     assert s["log_score"] == pytest.approx(-0.6931, abs=1e-4)
     assert s["pit"] == pytest.approx(0.5)  # 0.25 + 0.5 * 0.5
     assert s["covered_80"] and s["p_3_plus"] == pytest.approx(0)
@@ -96,3 +96,14 @@ def test_lineup_models_run_only_with_pregame_columns(tmp_path):
     report = evaluate(with_lineups, date(2025, 4, 5), date(2025, 4, 20), tmp_path / "b", lineup_mode="actual")
     assert report["forecast_by_model"]["glm-4b-v1"] > 0
     assert report["retrospective_upper_bound"]
+
+
+def test_outs_target(tmp_path):
+    rows = [start(i, i, pitcher=10 + i % 3, k=i % 9) | {"outs_recorded": 12 + i % 7} for i in range(1, 28)]
+    report = evaluate(logs(rows), date(2025, 4, 5), date(2025, 4, 20), tmp_path / "o", target="outs")
+    assert report["target"] == "outs" and report["baseline"] == "outs-trailing-empirical-v1"
+    names = {s["model"] for s in report["summary"]}
+    assert "outs-trailing-empirical-v1" in names and "glm-4b-v1" not in names
+    assert {"brier_12_plus", "brier_21_plus"} <= set(report["summary"][0])
+    scores = pl.read_parquet(tmp_path / "o" / "scores.parquet")
+    assert scores["outs_recorded"].min() >= 12

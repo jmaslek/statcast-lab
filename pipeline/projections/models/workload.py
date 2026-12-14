@@ -1,5 +1,6 @@
-"""Batters-faced distribution for a start: a ridge regression for the mean, fitted inside
-each fold, plus the training fold's empirical residuals for the shape (keeps short starts)."""
+"""Workload count distributions (batters faced, outs recorded) for a start: a ridge regression
+for the mean, fitted inside each fold, plus the training fold's empirical residuals for the
+shape, which keeps short starts at their real frequency."""
 
 import warnings
 from collections import Counter
@@ -18,13 +19,20 @@ COLUMNS = [
     "pitcher_k_rate",
     "pitcher_bb_rate",
     "is_home",
+    "day_of_year",  # starters are shortened late in the season
 ]
+RESIDUAL_BINS = 10
 RIDGE = 1.0
 MAX_BF = 40
 
 
-def fit_bf(train, columns=COLUMNS, ridge=RIDGE):
-    """Returns (mean function from frame to array, residuals array)."""
+def fit_bf(train, columns=COLUMNS, ridge=RIDGE, target="batters_faced"):
+    """Returns (mean function from frame to array, residual lookup by mean, coefficients).
+
+    The residual lookup returns training residuals from the same predicted-mean decile,
+    so long-outing forecasts do not borrow the right tail of short-outing ones.
+    """
+    train = _with_calendar(train.drop_nulls(target))
     cols = [c for c in columns if c in train.columns]
 
     def matrix(frame):
@@ -41,19 +49,35 @@ def fit_bf(train, columns=COLUMNS, ridge=RIDGE):
         Z = np.nan_to_num((matrix(frame) - mean) / sd)
         return np.column_stack([np.ones(len(Z)), Z])
 
-    y = train["batters_faced"].to_numpy().astype(float)
+    y = train[target].to_numpy().astype(float)
     D = design(train)
     penalty = ridge * np.eye(D.shape[1])
     penalty[0, 0] = 0
     beta = np.linalg.solve(D.T @ D + penalty, D.T @ y)
 
     def predict_mean(frame):
-        return design(frame) @ beta
+        return design(_with_calendar(frame)) @ beta
 
-    return predict_mean, y - predict_mean(train), beta
+    fitted = predict_mean(train)
+    residuals = y - fitted
+    edges = np.quantile(fitted, np.linspace(0, 1, RESIDUAL_BINS + 1)[1:-1])
+    bins = np.digitize(fitted, edges)
+    by_bin = [residuals[bins == b] for b in range(RESIDUAL_BINS)]
+    by_bin = [r if len(r) else residuals for r in by_bin]
+
+    def residuals_for(mean):
+        return by_bin[int(np.digitize(mean, edges))]
+
+    return predict_mean, residuals_for, beta
 
 
-def bf_weights(mean, residuals):
-    """Empirical residuals shifted to this start's mean, rounded and clipped to 1..MAX_BF."""
-    values = np.clip(np.rint(mean + residuals), 1, MAX_BF).astype(int)
+def _with_calendar(frame):
+    if "game_date" in frame.columns and "day_of_year" not in frame.columns:
+        return frame.with_columns(pl.col("game_date").dt.ordinal_day().alias("day_of_year"))
+    return frame
+
+
+def bf_weights(mean, residuals, low=1, high=MAX_BF):
+    """Empirical residuals shifted to this start's mean, rounded and clipped to low..high."""
+    values = np.clip(np.rint(mean + residuals), low, high).astype(int)
     return Counter(values.tolist())

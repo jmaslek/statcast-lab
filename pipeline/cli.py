@@ -159,7 +159,8 @@ def replay_starts(start, end, output, history_start, holdout):
 @click.option("--holdout", is_flag=True, help="Allow the reserved holdout season. Final frozen evaluation only.")
 @click.option("--lineups", type=click.Choice(["none", "projected", "actual"]), default="projected",
               help="Add opposing-lineup matchup features. 'actual' uses realized lineups: an upper bound, not a forecast.")
-def evaluate_models(start, end, output, history_start, no_diagnostics, holdout, lineups):
+@click.option("--target", type=click.Choice(["strikeouts", "outs"]), default="strikeouts")
+def evaluate_models(start, end, output, history_start, no_diagnostics, holdout, lineups, target):
     """Compare strikeout distributions on identical starts with monthly walk-forward folds."""
     from pathlib import Path
 
@@ -180,7 +181,7 @@ def evaluate_models(start, end, output, history_start, no_diagnostics, holdout, 
             logs = logs.filter(logs["game_date"] >= history_start.date())
         report = evaluate(
             logs, start.date(), end.date(), Path(output),
-            diagnostics=not no_diagnostics, allow_holdout=holdout, lineup_mode=lineups,
+            diagnostics=not no_diagnostics, allow_holdout=holdout, lineup_mode=lineups, target=target,
         )
     except (ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
