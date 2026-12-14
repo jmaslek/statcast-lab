@@ -26,6 +26,8 @@ GROUPS = {
     "lineup": ["pre_lineup_k_dev"],
     "mix": ["pre_lineup_whiff_dev", "pre_mix_vulnerability"],
     "interaction": ["pre_matchup_interaction"],
+    # Early-season K rate runs below the trailing rate; one shift per start, first five.
+    "ramp": [f"season_start_{i}" for i in range(5)],
 }
 
 
@@ -41,6 +43,11 @@ def design(frame):
         (_logit(c("pitcher_k_rate")) - league).alias("pitcher_dev"),
         (_logit(c("opponent_k_rate")) - league).alias("opponent_dev"),
         (_logit(c("pitcher_k_rate")) + _logit(c("opponent_k_rate")) - league).alias("offset"),
+        *[
+            (c("season_start_number") == i).cast(pl.Float64).alias(f"season_start_{i}")
+            for i in range(5)
+            if "season_start_number" in frame.columns
+        ],
     )
 
 

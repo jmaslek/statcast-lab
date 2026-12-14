@@ -20,6 +20,8 @@ COLUMNS = [
     "pitcher_bb_rate",
     "is_home",
     "day_of_year",  # starters are shortened late in the season
+    # Ramp-up: a separate shift for each of the first five starts of a season.
+    *[f"season_start_{i}" for i in range(5)],
 ]
 RESIDUAL_BINS = 10
 RIDGE = 1.0
@@ -73,7 +75,11 @@ def fit_bf(train, columns=COLUMNS, ridge=RIDGE, target="batters_faced"):
 
 def _with_calendar(frame):
     if "game_date" in frame.columns and "day_of_year" not in frame.columns:
-        return frame.with_columns(pl.col("game_date").dt.ordinal_day().alias("day_of_year"))
+        frame = frame.with_columns(pl.col("game_date").dt.ordinal_day().alias("day_of_year"))
+    if "season_start_number" in frame.columns and "season_start_0" not in frame.columns:
+        frame = frame.with_columns(
+            (pl.col("season_start_number") == i).cast(pl.Float64).alias(f"season_start_{i}") for i in range(5)
+        )
     return frame
 
 

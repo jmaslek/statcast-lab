@@ -184,7 +184,8 @@ MODELS = {
     # Frozen 4B set; needs lineup features, otherwise skipped. Ablations in docs/PROJECTIONS.md.
     "glm-4b-v1": rate_glm(*GLM_4A, "lineup", "mix", shrink_ratios=True),
     # 4D: fitted BF mean with empirical residual shape instead of the pitcher's last ten BF.
-    "glm-4b+bf-v2": rate_glm(*GLM_4A, "lineup", "mix", shrink_ratios=True, workload=True),
+    "glm-4b+bf-v3": rate_glm(*GLM_4A, "lineup", "mix", shrink_ratios=True, workload=True),
+    "glm-4b+bf+ramp-v1": rate_glm(*GLM_4A, "lineup", "mix", "ramp", shrink_ratios=True, workload=True),
 }
 DIAGNOSTICS = {"diagnostic-oracle-bf": oracle_bf}
 
@@ -246,7 +247,7 @@ def outs_fitted(features, logs, fold_start):
 
 
 OUTS_BASELINE = "outs-trailing-empirical-v1"
-OUTS_MODELS = {OUTS_BASELINE: outs_trailing, "outs-fitted-v2": outs_fitted}
+OUTS_MODELS = {OUTS_BASELINE: outs_trailing, "outs-fitted-v3": outs_fitted}
 TARGETS = {
     "strikeouts": dict(
         column="strikeouts", baseline=BASELINE, thresholds=THRESHOLDS, models=MODELS, diagnostics=DIAGNOSTICS

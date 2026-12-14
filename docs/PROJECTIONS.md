@@ -1,6 +1,6 @@
 # Statcast Lab prop system implementation plan
 
-**Current step — 4D, removal model.** Forecasts cover starts whose pitcher has at least one earlier eligible start; debuts are excluded by policy (about 2% of starts). Strikeouts: `glm-4b+bf-v2`, RPS 1.2417 (2024) and 1.2422 (2025). Outs: `outs-fitted-v2`, RPS 2.0033 and 1.9700 against 2.1137 and 2.0798 for the trailing baseline. Calibration by experience is within about two points of nominal, so a hierarchical model is not needed for spread. Next: the PA-level removal hazard and joint K–outs simulation. 2026 stays locked.
+**Current step — 4D, removal model and joint simulation.** Current models: strikeouts `glm-4b+bf+ramp-v1` (RPS 1.2402 in 2024, 1.2406 in 2025) and outs `outs-fitted-v3` (pooled RPS about 1.983). Debuts are excluded; a pitcher's first five starts each season are forecast but not bet. 2026 stays locked.
 
 **Ordering principle** — Build a probabilistic projection engine first. Odds, DFS and simulation consume its distributions. No sportsbook prices are used in training or model selection.
 
@@ -340,7 +340,15 @@ Debut starts (no earlier start in history; 110 in 2024, 106 in 2025) were biased
 
 Early-season starts (2024–2025, after the debut exclusion) are biased but well spread. Forecast minus actual by the pitcher's start number this season, 1st through 5th: K +0.02, +0.32, +0.37, +0.32, +0.20; outs −0.27, +0.64, +0.35, +0.31, +0.18; sixth and later −0.02 and −0.01. Middle-80% hit rate 0.79–0.81 throughout. By calendar week the opening weeks look normal, so the effect follows the pitcher's own ramp-up. Fourteen starts with no eligible history row (likely suspended games) were badly over-forecast (+2.1 K, +5.9 outs) and need a settlement-rule decision.
 
-- [ ] Model the ramp-up: the workload model has `season_start_number` as a linear term only. Try indicators for starts 1–5 or last season's final workload.
+- [x] Model the ramp-up: one indicator per start for a pitcher's first five starts of a season, in the workload model (`outs-fitted-v3`, `glm-4b+bf-v3`) and in the rate GLM (`glm-4b+bf+ramp-v1`, group `ramp`).
+
+| Ramp-up, 2024–2025 pooled | Bias by start 1–6+ (forecast − actual) | Paired RPS vs previous |
+|---|---|---|
+| Outs, workload indicators | −0.28, +0.25, +0.20, +0.39, +0.07, +0.02 (was −0.27, +0.64, +0.35, +0.31, +0.18, −0.01) | −0.0059 to −0.0006 |
+| K, workload indicators only | +0.02, +0.23, +0.31, +0.29, +0.18, −0.01 | −0.0011 to +0.0001 |
+| K, plus rate indicators | +0.04, −0.04, +0.09, +0.14, +0.17, +0.04 | −0.0020 to −0.0000; log +0.0000 to +0.0015 |
+
+Most of the strikeout ramp-up is in the rate, not the workload. `glm-4b+bf+ramp-v1` is the current strikeout model: RPS 1.2402 (2024) and 1.2406 (2025). The no-bet rule for the first five starts stays.
 
 | After exclusion | 2024 RPS | 2025 RPS |
 |---|---:|---:|
@@ -409,3 +417,4 @@ The commands below use existing project tooling. The `mlb props audit` command i
 | 2026-12-13 | 4D outs | `evaluate --target outs` with a trailing empirical baseline and fitted outs. Decile-conditional residuals and day of year fixed outs calibration (v2). `outs-fitted-v2` beats the trailing baseline by 0.097–0.142 RPS (2024) and 0.102–0.142 (2025). Owner kept 2026 locked until one final scoring. 89 tests passed and Ruff clean. | Removal hazard and joint simulation. |
 | 2026-12-13 | Eligibility | Calibration by experience is fine for strikeouts; debut starts were biased high. Owner excluded starts without an earlier eligible start from forecasts and training. 90 tests passed and Ruff clean. | Removal hazard and joint simulation. |
 | 2026-12-13 | Selection rule | Early-season bias found in starts 2–5 (+0.3 K, +0.3 to +0.6 outs), spread fine. Owner rule: keep forecasting and scoring them, but no paper selections on a pitcher's first five starts each season. Recorded under step 5. | Removal hazard and joint simulation; ramp-up term. |
+| 2026-12-13 | Ramp-up | Per-start indicators for a pitcher's first five starts in the workload model and rate GLM. Outs bias in starts 2–5 down to +0.07 to +0.39; strikeout bias to −0.04 to +0.17. New strikeout model `glm-4b+bf+ramp-v1`. 90 tests passed and Ruff clean. | Removal hazard and joint simulation. |
