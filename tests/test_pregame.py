@@ -113,3 +113,24 @@ def test_late_scratch_and_lineup_at_cutoff():
     assert pregame_snapshot(first, [early])["lineup"] == early["lineup"]
     with pytest.raises(ValueError):
         pregame_snapshot(first.replace(tzinfo=None), [])
+
+
+def test_new_pitch_metrics_and_velocity_delta():
+    def row(n, mph):
+        return dict(
+            start(n, n), tracked=80, whiffs=8, swings=40, called=10, ff_count=40,
+            ff_speed_sum=0.0, ff_speed_n=0, in_zone=40, out_zone=40, chases=12,
+            first_pitches=20, first_strikes=12, two_strike_pa=10, pitch_ks=5,
+            breaking=20, offspeed=8, fb_speed_sum=mph * 10, fb_speed_n=10,
+            ff_ivb_sum=160.0, ff_ivb_n=10, ext_sum=520.0, ext_n=80,
+            release_ss=80 * 0.01, release_n=80,
+        )
+
+    rows = [row(1, 95.0), row(2, 95.0), row(3, 92.0), row(4, 90.0)]
+    f = build_features(pl.DataFrame(rows), day(4), day(4)).to_dicts()[0]
+    assert f["swstr_rate"] == 0.1 and f["zone_rate"] == 0.5 and f["chase_rate"] == 0.3
+    assert f["first_strike_rate"] == 0.6 and f["putaway_rate"] == 0.5
+    assert f["breaking_usage"] == 0.25 and f["offspeed_usage"] == 0.1
+    assert f["ff_ivb"] == 16 and f["extension"] == 6.5
+    assert f["release_spread"] == pytest.approx(0.1)
+    assert f["fb_mph"] == pytest.approx(94) and f["fb_velo_delta"] == pytest.approx(-2)  # last 92 vs 94 window

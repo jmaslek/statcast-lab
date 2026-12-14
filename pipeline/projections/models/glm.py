@@ -17,6 +17,11 @@ GROUPS = {
     "recal": ["pitcher_dev", "opponent_dev"],
     "pitch": ["whiff_rate", "csw_rate", "four_seam_usage", "four_seam_mph", "pitcher_bb_rate"],
     "context": ["rest_days", "is_home"],
+    "swstr": ["swstr_rate"],
+    "command": ["zone_rate", "chase_rate", "first_strike_rate"],
+    "putaway": ["putaway_rate"],
+    "velocity": ["fb_mph", "fb_velo_delta"],
+    "arsenal": ["breaking_usage", "offspeed_usage", "ff_ivb", "extension", "release_spread"],
 }
 
 
@@ -50,9 +55,39 @@ def fit(X, k, n, offset, ridge=RIDGE, iters=50):
     return beta
 
 
-def fit_rates(train, columns):
-    """Fit on a design frame with labels. Returns a function from design frame to rates, and the coefficients."""
+# Rolling-window ratio features as (numerator, denominator) so they can be shrunk to the league.
+RATIOS = {
+    "whiff_rate": (pl.col("prior_whiffs"), "prior_swings"),
+    "csw_rate": (pl.col("prior_whiffs") + pl.col("prior_called"), "prior_tracked"),
+    "four_seam_usage": (pl.col("prior_ff_count"), "prior_tracked"),
+    "four_seam_mph": (pl.col("prior_ff_speed_sum"), "prior_ff_speed_n"),
+    "pitcher_bb_rate": (pl.col("prior_walks"), "prior_batters_faced"),
+    "swstr_rate": (pl.col("prior_whiffs"), "prior_tracked"),
+    "zone_rate": (pl.col("prior_in_zone"), "prior_tracked"),
+    "chase_rate": (pl.col("prior_chases"), "prior_out_zone"),
+    "first_strike_rate": (pl.col("prior_first_strikes"), "prior_first_pitches"),
+    "putaway_rate": (pl.col("prior_pitch_ks"), "prior_two_strike_pa"),
+    "breaking_usage": (pl.col("prior_breaking"), "prior_tracked"),
+    "offspeed_usage": (pl.col("prior_offspeed"), "prior_tracked"),
+    "fb_mph": (pl.col("prior_fb_speed_sum"), "prior_fb_speed_n"),
+    "ff_ivb": (pl.col("prior_ff_ivb_sum"), "prior_ff_ivb_n"),
+    "extension": (pl.col("prior_ext_sum"), "prior_ext_n"),
+}
+PRIOR_WEIGHTS = [0, 50, 100, 200, 400, 800, 1600]  # in denominator units (swings, pitches or BF)
 
+
+def shrink(frame, prior):
+    """Replace ratio features by (num + m * league) / (den + m) for each {feature: (league, m)} with m > 0."""
+    return frame.with_columns(
+        (
+            (RATIOS[f][0].fill_null(0) + m * mu) / (pl.col(RATIOS[f][1]).fill_null(0) + m)
+        ).alias(f)
+        for f, (mu, m) in prior.items()
+        if m > 0
+    )
+
+
+def _fit_fixed(train, columns):
     def matrix(frame):
         return frame.select(pl.col(columns).cast(pl.Float64)).to_numpy()
 
@@ -67,18 +102,44 @@ def fit_rates(train, columns):
     def standardize(frame):
         return np.nan_to_num((matrix(frame) - mean) / sd)
 
+    k = train["strikeouts"].to_numpy().astype(float)
+    n = train["batters_faced"].to_numpy().astype(float)
+    offset = train["offset"].to_numpy()
     if train.height >= MIN_TRAIN:
-        beta = fit(
-            standardize(train),
-            train["strikeouts"].to_numpy().astype(float),
-            train["batters_faced"].to_numpy().astype(float),
-            train["offset"].to_numpy(),
-        )
+        beta = fit(standardize(train), k, n, offset)
     else:
         beta = np.zeros(len(columns) + 1)
 
-    def rates(frame):
-        eta = frame["offset"].to_numpy() + beta[0] + standardize(frame) @ beta[1:]
-        return 1 / (1 + np.exp(-eta))
+    def eta(frame):
+        return frame["offset"].to_numpy() + beta[0] + standardize(frame) @ beta[1:]
 
-    return rates, beta
+    e = eta(train)
+    loglik = float(np.sum(k * e - n * np.logaddexp(0, e)))
+    return eta, beta, loglik
+
+
+def fit_rates(train, columns, shrink_ratios=False):
+    """Fit on a design frame with labels.
+
+    Returns a function from design frame to rates, the coefficients, and the
+    chosen {feature: (league mean, prior weight)}. With shrink_ratios, each ratio
+    feature's prior weight is picked by training likelihood, one feature at a time.
+    """
+    prior = {}
+    if shrink_ratios and train.height >= MIN_TRAIN:
+        for f in (f for f in columns if f in RATIOS):
+            num, den = RATIOS[f]
+            mu = train.select(num.sum() / pl.col(den).sum()).item()
+            if mu is None or not np.isfinite(mu):
+                continue
+            best = max(
+                PRIOR_WEIGHTS,
+                key=lambda m: _fit_fixed(shrink(train, {**prior, f: (mu, m)}), columns)[2],
+            )
+            prior[f] = (mu, best)
+    eta, beta, _ = _fit_fixed(shrink(train, prior), columns)
+
+    def rates(frame):
+        return 1 / (1 + np.exp(-eta(shrink(frame, prior))))
+
+    return rates, beta, prior

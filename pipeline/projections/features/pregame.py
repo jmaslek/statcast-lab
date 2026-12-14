@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import polars as pl
 
-VERSION = "starter-v1"
+VERSION = "starter-v2"
 IDENTITY = [
     "game_date",
     "game_pk",
@@ -22,7 +22,25 @@ PITCH_METRICS = [
     "ff_count",
     "ff_speed_sum",
     "ff_speed_n",
+    "in_zone",
+    "out_zone",
+    "chases",
+    "first_pitches",
+    "first_strikes",
+    "two_strike_pa",
+    "pitch_ks",
+    "breaking",
+    "offspeed",
+    "fb_speed_sum",
+    "fb_speed_n",
+    "ff_ivb_sum",
+    "ff_ivb_n",
+    "ext_sum",
+    "ext_n",
+    "release_ss",
+    "release_n",
 ]
+SWINGS = "('swinging_strike','swinging_strike_blocked','foul','foul_tip','hit_into_play','hit_into_play_no_out','hit_into_play_score')"
 
 
 def pregame_snapshot(scheduled_at: datetime, revisions: list[dict]) -> dict:
@@ -47,17 +65,34 @@ def load_history(client, end):
         SELECT s.game_date, s.game_pk, s.pitcher_id, s.team_id, s.opponent_id,
                s.pitch_hand, s.is_home, s.suspended, s.strikeouts, s.batters_faced,
                s.pitches_thrown, s.walks, s.outs_recorded, s.source_hash,
-               p.tracked, p.whiffs, p.swings, p.called, p.ff_count, p.ff_speed_sum, p.ff_speed_n
+               p.* EXCEPT (game_pk, pitcher)
         FROM (SELECT * FROM pitcher_game_logs FINAL WHERE game_date <= {end:Date}) AS s
         LEFT JOIN (
             SELECT game_pk, pitcher, count() AS tracked,
                    countIf(description IN ('swinging_strike','swinging_strike_blocked','foul_tip')) AS whiffs,
-                   countIf(description IN ('swinging_strike','swinging_strike_blocked','foul','foul_tip',
-                            'hit_into_play','hit_into_play_no_out','hit_into_play_score')) AS swings,
+                   countIf(description IN """ + SWINGS + """) AS swings,
                    countIf(description = 'called_strike') AS called,
                    countIf(pitch_type = 'FF') AS ff_count,
                    sumIf(toFloat64(release_speed), pitch_type = 'FF' AND isNotNull(release_speed)) AS ff_speed_sum,
-                   countIf(pitch_type = 'FF' AND isNotNull(release_speed)) AS ff_speed_n
+                   countIf(pitch_type = 'FF' AND isNotNull(release_speed)) AS ff_speed_n,
+                   countIf(zone BETWEEN 1 AND 9) AS in_zone,
+                   countIf(zone > 9) AS out_zone,
+                   countIf(zone > 9 AND description IN """ + SWINGS + """) AS chases,
+                   countIf(pitch_number = 1) AS first_pitches,
+                   countIf(pitch_number = 1 AND type IN ('S', 'X')) AS first_strikes,
+                   uniqExactIf(at_bat_number, strikes = 2) AS two_strike_pa,
+                   countIf(events IN ('strikeout', 'strikeout_double_play')) AS pitch_ks,
+                   countIf(pitch_type IN ('SL', 'ST', 'SV', 'CU', 'KC', 'CS')) AS breaking,
+                   countIf(pitch_type IN ('CH', 'FS', 'FO', 'SC')) AS offspeed,
+                   sumIf(toFloat64(release_speed), pitch_type IN ('FF', 'SI') AND isNotNull(release_speed)) AS fb_speed_sum,
+                   countIf(pitch_type IN ('FF', 'SI') AND isNotNull(release_speed)) AS fb_speed_n,
+                   sumIf(toFloat64(pfx_z) * 12, pitch_type = 'FF' AND isNotNull(pfx_z)) AS ff_ivb_sum,
+                   countIf(pitch_type = 'FF' AND isNotNull(pfx_z)) AS ff_ivb_n,
+                   sumIf(toFloat64(release_extension), isNotNull(release_extension)) AS ext_sum,
+                   countIf(isNotNull(release_extension)) AS ext_n,
+                   -- within-start squared deviation, so pooling across starts ignores rubber moves between starts
+                   (varPop(toFloat64(release_pos_x)) + varPop(toFloat64(release_pos_z))) * count(release_pos_x) AS release_ss,
+                   count(release_pos_x) AS release_n
             FROM pitches
             WHERE game_type = 'R' AND game_date <= {end:Date}
               AND description NOT IN ('automatic_ball', 'automatic_strike')
@@ -111,19 +146,16 @@ def build_features(logs, start, end, *, window=10, team_window=30, prior_bf=100)
         & pl.col("batters_faced").is_not_null()
         & pl.col("pitches_thrown").is_not_null()
     )
-    if set(PITCH_METRICS) <= set(hist.columns):
-        hist = hist.with_columns(
-            [
-                pl.when(pl.col("tracked") == pl.col("pitches_thrown"))
-                .then(pl.col(k))
-                .alias(k)
-                for k in PITCH_METRICS
-            ]
-        )
-    else:
-        hist = hist.with_columns(
-            pl.lit(None, dtype=pl.Float64).alias(k) for k in PITCH_METRICS
-        )
+    # Missing metric columns (e.g. older fixtures) become null; present ones need complete tracking.
+    complete = (
+        pl.col("tracked") == pl.col("pitches_thrown") if "tracked" in hist.columns else pl.lit(False)
+    )
+    hist = hist.with_columns(
+        pl.when(complete).then(pl.col(k)).alias(k)
+        if k in hist.columns
+        else pl.lit(None, dtype=pl.Float64).alias(k)
+        for k in PITCH_METRICS
+    )
 
     c = pl.col
     league = (
@@ -168,6 +200,8 @@ def build_features(logs, start, end, *, window=10, team_window=30, prior_bf=100)
                     *PITCH_METRICS,
                 ]
             ],
+            roll("fb_speed_sum", 1, pitcher).alias("last_fb_speed_sum"),
+            roll("fb_speed_n", 1, pitcher).alias("last_fb_speed_n"),
             c("game_pk")
             .cum_count()
             .over(pitcher)
@@ -210,6 +244,21 @@ def build_features(logs, start, end, *, window=10, team_window=30, prior_bf=100)
         ),
         _rate(c("prior_ff_count"), c("prior_tracked")).alias("four_seam_usage"),
         _rate(c("prior_ff_speed_sum"), c("prior_ff_speed_n")).alias("four_seam_mph"),
+        _rate(c("prior_whiffs"), c("prior_tracked")).alias("swstr_rate"),
+        _rate(c("prior_in_zone"), c("prior_tracked")).alias("zone_rate"),
+        _rate(c("prior_chases"), c("prior_out_zone")).alias("chase_rate"),
+        _rate(c("prior_first_strikes"), c("prior_first_pitches")).alias("first_strike_rate"),
+        _rate(c("prior_pitch_ks"), c("prior_two_strike_pa")).alias("putaway_rate"),
+        _rate(c("prior_breaking"), c("prior_tracked")).alias("breaking_usage"),
+        _rate(c("prior_offspeed"), c("prior_tracked")).alias("offspeed_usage"),
+        _rate(c("prior_fb_speed_sum"), c("prior_fb_speed_n")).alias("fb_mph"),
+        (
+            _rate(c("last_fb_speed_sum"), c("last_fb_speed_n"))
+            - _rate(c("prior_fb_speed_sum"), c("prior_fb_speed_n"))
+        ).alias("fb_velo_delta"),
+        _rate(c("prior_ff_ivb_sum"), c("prior_ff_ivb_n")).alias("ff_ivb"),
+        _rate(c("prior_ext_sum"), c("prior_ext_n")).alias("extension"),
+        _rate(c("prior_release_ss"), c("prior_release_n")).sqrt().alias("release_spread"),
         _rate(c("prior_strikeouts"), c("prior_starts")).alias("mean_k"),
         _rate(c("prior_batters_faced"), c("prior_starts"))
         .fill_null(_rate(c("league_bf"), c("league_starts")))

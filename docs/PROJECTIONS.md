@@ -1,6 +1,6 @@
 # Statcast Lab prop system implementation plan
 
-**Current step — 4A, new pitcher features.** The evaluation harness (3B) and dispersion fix (3C) are done. The beta-binomial is the new baseline. A fold-fitted binomial GLM over existing features beats it by 0.017 RPS (1.3%) on 2025. Next, add per-feature shrinkage (the GLM is worse than baseline for pitchers with 1–4 prior starts), then the new pitch-level feature groups one at a time. 2026 is loaded but locked behind `--holdout`.
+**Current step — 4B, batter matchup features.** 4A is frozen as `glm-4a-v1`: a fold-fitted, shrunk binomial GLM that beats the beta-binomial baseline by 1.2% RPS in 2024 and 1.6% in 2025. Rolling pitch-level features beyond whiff, CSW and four-seam usage and velocity add little. The next gains should come from the opposing lineup and from workload. All seasons 2021–2026 are loaded, audited and reconciled. 2024 and 2025 are now used for selection; 2026 stays locked behind `--holdout`.
 
 **Ordering principle** — Build a probabilistic projection engine first. Odds, DFS and simulation consume its distributions. No sportsbook prices are used in training or model selection.
 
@@ -16,14 +16,14 @@ Pick the first unchecked item with its dependencies satisfied. Keep each change 
 
 | Step | Deliverable | Requires | Status |
 |---|---|---|---|
-| 0A | Coverage and join audit | Existing ClickHouse data or fixtures | 2025 done; other seasons pending |
+| 0A | Coverage and join audit | Existing ClickHouse data or fixtures | Done for 2021–2025 |
 | 0B | Pregame lineup and price snapshots | Source access or fixture importer | Deferred; optional trial early 2027 season |
 | 1 | Official starter results and reconciled events | 0A | Done |
 | 2 | Pregame features | 1 | Done except lineups |
 | 3 | Replayable strikeout baseline | 2 | Done |
 | 3B | Walk-forward evaluation harness | 3 | Done |
-| 3C | Error decomposition, dispersion, warm start | 3B | Done; warm default pending 2023–2024 audits |
-| 4A | Advanced pitcher features | 3C | In progress: GLM vehicle and existing features done |
+| 3C | Error decomposition, dispersion, warm start | 3B | Done |
+| 4A | Advanced pitcher features | 3C | Frozen as `glm-4a-v1`; EWMA and hand splits open |
 | 4B | Batter matchup features with projected lineups | 4A | |
 | 4C | Hierarchical Bayesian PA strikeout model | 4B, with 4D | |
 | 4D | Workload, removal and joint simulation (outs) | 3C | |
@@ -38,7 +38,7 @@ Pick the first unchecked item with its dependencies satisfied. Keep each change 
 - [x] Compare completed regular-season games from `pipeline/ingest/plays.py` with distinct game IDs in `pitches`, `game_plays` and `play_runners`. Report counts by season and month, missing games, duplicates and null IDs. A game without runner events warrants inspection, not automatic exclusion.
 - [x] Test pitch uniqueness on game, at-bat and pitch number. Verify how Statcast at-bat numbers map to StatsAPI play indices using batter, pitcher and inning. Count ambiguous and unmatched rows before joining. Check for row multiplication after joins.
 - [x] Add deterministic tests covering a duplicate pitch, a missing game, two games on the same date and an unmatched play. Report missing sources separately from valid zero counts.
-- [ ] Run on one month and then all available seasons. Record coverage, exclusions, recommended backfills and a candidate holdout here. Do not automatically backfill or mutate existing analytics tables.
+- [x] Run on one month and then all available seasons. 2021–2024 audited on 2026-12-13 (see work log); 2025 earlier. 2026 is the holdout.
 
 **Done when** a second run on unchanged inputs produces the same counts, and every discrepancy is quantified. If ClickHouse is unavailable, finish the fixture tests and keep the live audit open.
 
@@ -179,7 +179,7 @@ A model is a function `(fold_features, logs, fold_start) -> frame of KEY + pmf`.
 - [x] Diagnostic with realized BF and the baseline rate. It is not a forecast and never enters model selection.
 - [x] Warm start with prior-season history, compared on identical starts.
 - [x] Beta-binomial dispersion fitted inside each fold by maximum likelihood on earlier starts given their realized BF. Accepted as `beta-binomial-v1`, the new baseline for paired intervals.
-- [ ] Make the warm-start history the default reference for later experiments once 2023 and 2024 audits pass.
+- [x] Warm-start history is the default reference: use `--history-start 2022-03-01` for 2024 and 2025 evaluations.
 
 ### 2025 results (history from 2025-03-18 unless noted)
 
@@ -201,15 +201,16 @@ A model is a function `(fold_features, logs, fold_start) -> frame of KEY + pmf`.
 Recompute every feature per start from `pitches` and roll it with the same strictly-prior `_prior` join. Never read the season tables. Each feature group enters the model alone first, then cumulatively.
 
 - [x] Rate model that can take features: `pipeline/projections/models/glm.py`. A ridge-penalized binomial GLM on start-level K out of BF, with the baseline matchup log odds as an offset, fitted by Newton steps in numpy at each fold start. Features are standardized on the training fold. Fewer than 200 training starts keep the baseline rate. The beta-binomial concentration is refit on the GLM's rates. Variants are registered by feature group in `compare.py`, and per-fold coefficients are saved in the report.
-- [ ] Per-feature shrinkage. Fit each rate's prior strength by method of moments on earlier folds instead of the fixed 100 BF. Whiff rate stabilizes much faster than K%.
+- [x] Per-feature shrinkage. Each ratio feature is pulled to the training-fold league value with a prior weight chosen from 0–1,600 denominator units by training likelihood, one feature at a time (`glm.RATIOS`, `glm.shrink`). Chosen weights vary between folds, so the likelihood is flat in them.
 - [ ] Exponential weighting by BF instead of a 10-start window. Fit the half-life inside folds.
 - [x] Existing features as a first ablation: reweighting of the shrunk pitcher and opponent rates, then whiff, CSW, four-seam usage and velocity, walk rate, then rest days and home. Results below.
-- [ ] Swinging strike per pitch, alongside the existing whiff per swing and CSW.
-- [ ] Command group: zone rate and chase rate (`zone` 1–9), first-pitch strike rate. Reuse the `arsenal.py` definitions.
-- [ ] Two-strike put-away: strikeouts per two-strike PA.
-- [ ] Velocity delta: four-seam (or primary fastball) velocity in the last start minus the pitcher's trailing baseline. A drop is also an injury and workload signal.
-- [ ] Arsenal: usage by pitch group (fastball, breaking, offspeed) and change versus the trailing baseline. Movement (`pfx_x`, `pfx_z`), extension and release-point spread (`release_pos_x/z` standard deviation) as stuff and consistency proxies.
-- [ ] Handedness: whiff and K rate against LHB and RHB separately, weighted later by the projected lineup's handedness mix.
+- [x] Swinging strike per pitch. Rejected.
+- [x] Command group: zone rate, chase rate, first-pitch strike rate. Rejected.
+- [x] Two-strike put-away: strikeouts per two-strike PA from pitch events (99.9% of official K). Accepted.
+- [x] Velocity: FF/SI velocity and last start minus the 10-start window. Neutral, left out. The delta coefficient is consistently positive (+0.02) but does not move scores.
+- [x] Arsenal: breaking and offspeed usage, four-seam induced vertical break, extension, pooled within-start release spread. Accepted.
+- [ ] Exponential weighting by BF instead of a 10-start window.
+- [ ] Handedness: whiff and K rate against LHB and RHB, weighted by the projected lineup's handedness mix. Needs 4B lineups.
 
 **Done when** each group has an ablation row in an `evaluate` report on 2024–2025 with paired intervals, and the accepted set is frozen with a feature version.
 
@@ -227,6 +228,28 @@ Recompute every feature per start from `pitches` and roll it with the same stric
 - Pitchers with one to four prior starts get worse (RPS 1.305 against 1.291 for the baseline). Their pitch features are unshrunk. Per-feature shrinkage comes next.
 - 6+ K reliability is now under-forecast at both ends (16.5% against 18.9% in the 10–20% bin, 54% against 58% in the 50–60% bin). This threshold mixes in workload, so check K-per-BF calibration before adjusting.
 - All variants were chosen and compared on 2025. Treat 2025 as validation data from here on, and freeze the selection before touching the holdout.
+
+### Shrinkage and feature groups, 2024 and 2025 with history from 2022
+
+Per-feature shrinkage (`glm-shrunk-v1`) fixed the small-sample problem on 2025: RPS for pitchers with one to four prior starts went from 1.2994 to 1.2843 (baseline 1.2905). Each new group was then added alone to `glm-shrunk-v1`. Paired RPS difference against `glm-shrunk-v1`, negative is better:
+
+| Added group | 2024 | 2025 | Pooled, 95% |
+|---|---:|---:|---|
+| Swinging strike per pitch | +0.0009 | −0.0000 | −0.0000 to +0.0009 |
+| Zone, chase, first-pitch strike | +0.0009 | +0.0003 | −0.0000 to +0.0012 |
+| Two-strike put-away | −0.0005 | −0.0012 | −0.0015 to −0.0001 |
+| Velocity and last-start change | −0.0010 | −0.0000 | −0.0020 to +0.0011 |
+| Arsenal, movement, extension, release | −0.0010 | −0.0005 | −0.0014 to −0.0001 |
+| All groups | −0.0021 | −0.0008 | −0.0034 to +0.0006 |
+
+| Frozen `glm-4a-v1` | RPS | Beta-binomial RPS | Paired vs beta-binomial, 95% | Log score gain |
+|---|---:|---:|---|---|
+| 2024 (4,746 starts) | 1.2588 | 1.2742 | −0.0225 to −0.0076 | +0.0069 to +0.0175 |
+| 2025 (4,752 starts) | 1.2555 | 1.2753 | −0.0275 to −0.0128 | +0.0097 to +0.0204 |
+
+- Collinear rates trade weight between folds (whiff per swing and swinging strike per pitch flip signs early in 2025). Coefficients are for prediction, not interpretation.
+- Gains are concentrated in pitchers with a full 10-start window. The 2025 one-to-four bucket (290 starts) is 1.2965 against 1.2907 for the baseline; 2024 (338 starts) is 1.2103 against 1.2408.
+- The realized-BF diagnostic still beats `glm-4a-v1` by about 0.04 RPS in 2025. Workload (4D) is now a comparable lever to further rate work.
 
 ## 4B · Batter matchup features
 
@@ -306,3 +329,5 @@ The commands below use existing project tooling. The `mlb props audit` command i
 | 2026-12-13 | 3B and 3C | Added `mlb props evaluate` and the 2026 guard. 76 tests passed and Ruff clean. 2025 evaluation reproduced replay MAE (1.8415 and 1.9167). Realized-BF diagnostic −4.8% RPS, U-shaped PIT, warm start −0.0125 RPS concentrated in April and May. Backfill running (2023 at 1,724 games; 2024–2026 complete). | Fit dispersion in folds, then the 4A GLM vehicle. Audit 2023 and 2024 when the backfill finishes. |
 | 2026-12-13 | Priority | Owner decision: distribution quality before odds. 0B moved to last, with an optional capture trial in the first weeks of the 2027 season. | Continue 3C. |
 | 2026-12-13 | 3C and 4A | Beta-binomial accepted (flat PIT, RPS −0.0007 to −0.0042, concentration 75). Added the fold-fitted GLM rate model and three ablation variants. Full variant RPS 1.2599 against 1.2768, paired −0.025 to −0.0097. 80 tests passed and Ruff clean. | Per-feature shrinkage, then new pitch-level groups (zone and chase, put-away, velocity delta, arsenal, hand splits). |
+| 2026-12-13 | 0A and 1, 2021–2024 | Backfill finished. Audits complete for 2021–2024: every scheduled game present in pitches, plays and runners; no duplicate keys; 172–241 context mismatches and 28–37 unmatched plays per season; no join inflation. Starter reconciliation passed for all four seasons (4,856–4,860 starts; only mid-PA flags, 28–36 per season). | Use 2022+ history by default. |
+| 2026-12-13 | 4A | Per-feature shrinkage accepted. Added 18 pitch metrics to the history query (feature version starter-v2) and five groups. Put-away and arsenal accepted on 2024 and 2025 pooled; swinging strike and command rejected; velocity neutral. Frozen `glm-4a-v1`: RPS 1.2588 (2024) and 1.2555 (2025) against 1.2742 and 1.2753. 82 tests passed and Ruff clean. | 4B projected lineups and batter features. |

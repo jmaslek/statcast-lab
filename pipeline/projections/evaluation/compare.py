@@ -134,19 +134,19 @@ def beta_binomial(features, logs, fold_start):
     )
 
 
-def rate_glm(*groups):
+def rate_glm(*groups, shrink_ratios=False):
     """Beta-binomial mixture whose rate comes from a fold-fitted binomial GLM over the given feature groups."""
     columns = [col for g in groups for col in glm.GROUPS[g]]
 
     def model(features, logs, fold_start):
         rows = glm.design(features.drop_nulls("league_k_rate"))
         train = training_frame(logs, fold_start)
-        c, beta = None, np.zeros(len(columns) + 1)
+        c, beta, prior = None, np.zeros(len(columns) + 1), {}
         if train is None:
             rates = lambda f: 1 / (1 + np.exp(-f["offset"].to_numpy()))  # noqa: E731
         else:
             train = glm.design(train)
-            rates, beta = glm.fit_rates(train, columns)
+            rates, beta, prior = glm.fit_rates(train, columns, shrink_ratios)
             # shortcut: concentration uses in-sample rates; fine at thousands of starts per few coefficients.
             c = concentration_mle(
                 list(zip(train["strikeouts"], train["batters_faced"], rates(train).tolist()))
@@ -156,6 +156,7 @@ def rate_glm(*groups):
         return out.with_columns(
             pl.lit(c, dtype=pl.Float64).alias("concentration"),
             pl.Series("coefficients", [beta.tolist()] * out.height, dtype=pl.List(pl.Float64)),
+            pl.lit(json.dumps({f: m for f, (_, m) in prior.items()})).alias("prior_weights"),
         )
 
     model.columns = ["intercept", *columns]
@@ -167,9 +168,10 @@ MODELS = {
     "empirical-bf-binomial-v1": baseline,
     "trailing-poisson": trailing_poisson,
     BASELINE: beta_binomial,
-    "glm-recal-v1": rate_glm("recal"),
-    "glm-recal-pitch-v1": rate_glm("recal", "pitch"),
-    "glm-recal-pitch-context-v1": rate_glm("recal", "pitch", "context"),
+    # Ablations (unshrunk recal/pitch/context; each 4A group alone) are recorded in docs/PROJECTIONS.md.
+    "glm-shrunk-v1": rate_glm("recal", "pitch", "context", shrink_ratios=True),
+    # Frozen 4A set, selected on 2024 and 2025 pooled.
+    "glm-4a-v1": rate_glm("recal", "pitch", "context", "putaway", "arsenal", shrink_ratios=True),
 }
 DIAGNOSTICS = {"diagnostic-oracle-bf": oracle_bf}
 
@@ -245,7 +247,7 @@ def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout
     metrics = pl.DataFrame(
         [pmf_scores(p, k, u) for p, k, u in labelled.select("pmf", "strikeouts", "u").iter_rows()]
     )
-    scored = pl.concat([labelled.drop("pmf", "u", "coefficients", strict=False), metrics], how="horizontal").with_columns(
+    scored = pl.concat([labelled.drop("pmf", "u", "coefficients", "prior_weights", strict=False), metrics], how="horizontal").with_columns(
         (pl.col("expected_k") - pl.col("strikeouts")).abs().alias("absolute_error"),
         pl.col("game_date").dt.year().alias("season"),
         pl.col("prior_starts")
@@ -355,6 +357,14 @@ def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout
                     for f, b in forecasts.filter(pl.col("model") == name)
                     .group_by("fold")
                     .agg(pl.col("coefficients").first())
+                    .sort("fold")
+                    .iter_rows()
+                },
+                "prior_weights": {
+                    str(f): json.loads(w)
+                    for f, w in forecasts.filter(pl.col("model") == name)
+                    .group_by("fold")
+                    .agg(pl.col("prior_weights").first())
                     .sort("fold")
                     .iter_rows()
                 },

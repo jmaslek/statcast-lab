@@ -32,9 +32,17 @@ def frame(n, k=6):
 
 def test_small_training_keeps_baseline_rate_and_handles_missing():
     train = glm.design(frame(10))
-    rates, beta = glm.fit_rates(train, ["pitcher_dev", "whiff_rate"])
-    assert not beta.any()
+    rates, beta, prior = glm.fit_rates(train, ["pitcher_dev", "whiff_rate"], True)
+    assert not beta.any() and prior == {}
     assert rates(train)[0] == pytest.approx(0.25, abs=1e-4)  # offset reproduces the matchup rate
     big = glm.design(frame(500))
-    rates, beta = glm.fit_rates(big, ["pitcher_dev", "whiff_rate"])
+    rates, beta, _ = glm.fit_rates(big, ["pitcher_dev", "whiff_rate"])
     assert np.isfinite(beta).all() and rates(big)[0] == pytest.approx(0.25, abs=0.01)
+
+
+def test_shrink_pulls_small_samples_to_league():
+    f = pl.DataFrame({"prior_whiffs": [1, 100, None], "prior_swings": [2, 400, None], "whiff_rate": [0.5, 0.25, None]})
+    out = glm.shrink(f, {"whiff_rate": (0.25, 100)})["whiff_rate"].to_list()
+    assert out[0] == pytest.approx(26 / 102)  # two swings barely move off the league rate
+    assert out[1] == pytest.approx(0.25) and out[2] == pytest.approx(0.25)
+    assert glm.shrink(f, {"whiff_rate": (0.25, 0)})["whiff_rate"].to_list()[0] == 0.5
