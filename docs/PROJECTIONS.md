@@ -338,6 +338,10 @@ Randomized PIT on 2024–2025 by career starts since 2022. Strikeouts: middle-80
 
 Debut starts (no earlier start in history; 110 in 2024, 106 in 2025) were biased, not too narrow: 4.4 K forecast against 3.2–3.3 actual, 13.8 outs against 10.8, middle-80% hit rate 0.61–0.71. They average 61 pitches and 15–16 BF, and 28% end at six outs or fewer (call-ups, openers, spot starts). They had also been missing from the strikeout comparison set because the trailing benchmark cannot forecast them. Decision: exclude them from forecasts and training.
 
+Early-season starts (2024–2025, after the debut exclusion) are biased but well spread. Forecast minus actual by the pitcher's start number this season, 1st through 5th: K +0.02, +0.32, +0.37, +0.32, +0.20; outs −0.27, +0.64, +0.35, +0.31, +0.18; sixth and later −0.02 and −0.01. Middle-80% hit rate 0.79–0.81 throughout. By calendar week the opening weeks look normal, so the effect follows the pitcher's own ramp-up. Fourteen starts with no eligible history row (likely suspended games) were badly over-forecast (+2.1 K, +5.9 outs) and need a settlement-rule decision.
+
+- [ ] Model the ramp-up: the workload model has `season_start_number` as a linear term only. Try indicators for starts 1–5 or last season's final workload.
+
 | After exclusion | 2024 RPS | 2025 RPS |
 |---|---:|---:|
 | `glm-4b+bf-v2` | 1.2417 | 1.2422 |
@@ -355,6 +359,7 @@ Debut starts (no earlier start in history; 110 in 2024, 106 in 2025) were biased
 - [ ] Match each immutable forecast to the latest active quote observed by the decision time. Set a configurable maximum quote age. Skip stale, suspended, mismatched or unresolved offers and log why.
 - [ ] Compute win, push and loss probabilities directly from the count distribution. For decimal odds d, expected net units per unit risked equal `p_win × (d − 1) − p_loss`. Fair decimal odds equal `(1 − p_push) / p_win` for positive win probability.
 - [ ] For a market benchmark, normalize reciprocal decimal prices from opposing sides at the same book, line and snapshot. Compare against model probability conditional on no push. Flag one-sided markets.
+- [ ] Selection rule decided 2026-12-13 (owner): no paper selections on a pitcher's first five starts of each season (`season_start_number` 0–4). Those starts are still forecast and scored. Debut starts have no forecast at all.
 - [ ] Freeze eligibility, price selection and paper staking rules before evaluation. Store the observed quote, decision, model version, rule version and reason. Prevent repeated captures from counting as independent selections.
 - [ ] Settle against official results and versioned book rules. Test integer pushes, half lines, scratches, postponements, voids and stat corrections. Keep closing quotes isolated from pregame features.
 - [ ] Report quote coverage, selection count, net units, ROI, drawdown, same-line closing price movement and date-block uncertainty intervals. Show missing closes explicitly.
@@ -403,3 +408,4 @@ The commands below use existing project tooling. The `mlb props audit` command i
 | 2026-12-13 | 4D | Added last-start and season-start-number features and a fold-fitted BF distribution. `glm-4b+bf-v1` beats `glm-4b-v1` by 0.0060 RPS pooled (−0.0097 to −0.0022). 88 tests passed and Ruff clean. | Outs baseline, then removal hazard and simulation. |
 | 2026-12-13 | 4D outs | `evaluate --target outs` with a trailing empirical baseline and fitted outs. Decile-conditional residuals and day of year fixed outs calibration (v2). `outs-fitted-v2` beats the trailing baseline by 0.097–0.142 RPS (2024) and 0.102–0.142 (2025). Owner kept 2026 locked until one final scoring. 89 tests passed and Ruff clean. | Removal hazard and joint simulation. |
 | 2026-12-13 | Eligibility | Calibration by experience is fine for strikeouts; debut starts were biased high. Owner excluded starts without an earlier eligible start from forecasts and training. 90 tests passed and Ruff clean. | Removal hazard and joint simulation. |
+| 2026-12-13 | Selection rule | Early-season bias found in starts 2–5 (+0.3 K, +0.3 to +0.6 outs), spread fine. Owner rule: keep forecasting and scoring them, but no paper selections on a pitcher's first five starts each season. Recorded under step 5. | Removal hazard and joint simulation; ramp-up term. |
