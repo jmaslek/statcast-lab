@@ -400,7 +400,19 @@ A review of published and practitioner work asked whether this approach makes se
 
 - [x] `game_officials` table and `mlb props officials --start --end` (`pipeline/ingest/officials.py`): umpires from MLB box scores, separate from starter labels. Loaded 2021–2026. Plate assignments are published on game day, so live use must capture them with an observed time (0B).
 - [x] Pregame features, all from strictly earlier dates: park K log-odds vs the home team's road games (3 years), plate umpire K log-odds vs league (2 years), and called strikes above a location-bin expectation per take for the catcher of the pitcher's previous start (1 year; expectations from earlier seasons only). Enabled by `mlb props evaluate --context`; variants `exp-k+park-v1`, `exp-k+umpire-v1`, `exp-k+framing-v1`, `exp-k+context-v1`.
-- [ ] Results below.
+- [x] Results, 2024 and 2025 with history from 2022, paired against `glm-4b+bf+ramp-v1` (negative RPS is better). Coverage: park and umpire 100%, framing 98% (pitchers whose previous start had no tracked catcher).
+
+| Variant | 2024 RPS diff | 2025 RPS diff | Pooled RPS, 95% | Pooled log score, 95% | Coefficient per SD |
+|---|---:|---:|---|---|---|
+| + park | −0.0041 | +0.0007 | −0.0043 to +0.0009 | −0.0003 to +0.0034 | +0.045 to +0.051 |
+| + umpire | −0.0002 | −0.0002 | −0.0006 to +0.0003 | −0.0002 to +0.0005 | +0.009 to +0.011 |
+| + framing | −0.0003 | +0.0000 | −0.0008 to +0.0005 | −0.0003 to +0.0007 | +0.008 to +0.015 |
+| + all three | −0.0047 | +0.0003 | −0.0051 to +0.0008 | +0.0001 to +0.0043 | as above |
+| + all three + stuff | −0.0057 | +0.0008 | −0.0058 to +0.0010 | +0.0006 to +0.0053 | stuff +0.077 to +0.083 |
+
+- Not accepted under the RPS rule: no pooled RPS interval excludes zero, and every gain comes from 2024 while 2025 is flat or slightly worse. Log score improves for the combined variants, so they stay registered as candidates for 4E blending rather than being deleted.
+- Umpire and framing effects are real but tiny after shrinkage: the umpire feature's spread is 0.031 log-odds (about ±0.7% K per BF, ±0.15 K per start), framing even smaller. Neither moves forecasts enough to show up in scores. This is consistent with the research saying zone effects are small per game.
+- Park carries the most weight (+0.05 per SD, stable) but overlaps with the home/away term already in the model.
 
 ### 4G · Pitch-level stuff model — `pipeline/projections/models/stuff.py`
 
@@ -466,3 +478,4 @@ The commands below use existing project tooling. The `mlb props audit` command i
 | 2026-12-13 | Selection rule | Early-season bias found in starts 2–5 (+0.3 K, +0.3 to +0.6 outs), spread fine. Owner rule: keep forecasting and scoring them, but no paper selections on a pitcher's first five starts each season. Recorded under step 5. | Removal hazard and joint simulation; ramp-up term. |
 | 2026-12-13 | Ramp-up | Per-start indicators for a pitcher's first five starts in the workload model and rate GLM. Outs bias in starts 2–5 down to +0.07 to +0.39; strikeout bias to −0.04 to +0.17. New strikeout model `glm-4b+bf+ramp-v1`. 90 tests passed and Ruff clean. | Removal hazard and joint simulation. |
 | 2026-12-13 | 4D simulation | PA simulation with fold-fitted removal hazard. Workload matches actual percentiles; baserunning outs and double-play-conditional pools fixed an outs-per-BF gap. Ties the K model, loses to fitted outs on RPS, but gets joint K–outs frequencies right where the product of marginals understates them by about 25%. 93 tests passed and Ruff clean. | 4E comparison and ensemble, or 0B lineup capture. |
+| 2026-12-13 | 4F and 4G | Research review recorded in "Research notes". Loaded umpires 2021–2026 (`game_officials`). Park, umpire, framing and pitch-level stuff features built leak-free and tested on 2024–2025. None clears the paired RPS bar; combined context plus stuff improves log score (+0.0006 to +0.0053) and 2024 RPS, flat in 2025. Kept as 4E candidates. 97 tests passed and Ruff clean. | 4E comparison and blend, then freeze and score 2026 once; or 0B lineup and umpire capture. |

@@ -43,12 +43,12 @@ def load_context_inputs(client, end):
     params = {"end": end}
     games = _frame(client.query(
         f"""
-        SELECT game_pk, any(game_date) AS game_date, any(home_team) AS home_team, any(away_team) AS away_team,
+        SELECT game_pk, any(game_date) AS played_on, any(home_team) AS home_team, any(away_team) AS away_team,
                countIf(NOT ({NOT_PA})) AS pa,
                countIf(event_type IN ('strikeout', 'strikeout_double_play')) AS k
         FROM game_plays WHERE game_date <= {{end:Date}} AND is_complete
         GROUP BY game_pk
-        """, parameters=params))
+        """, parameters=params)).rename({"played_on": "game_date"})
     try:
         umpires = _frame(client.query(
             """SELECT game_pk, argMax(official_id, loaded_at) AS umpire_id FROM game_officials
