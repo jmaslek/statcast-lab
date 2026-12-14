@@ -1,6 +1,6 @@
 # Statcast Lab prop system implementation plan
 
-**Current step — 4D, removal model.** Strikeouts: `glm-4b+bf-v2`, RPS 1.2420 (2024) and 1.2433 (2025), about 2.7% better than the original replay. Outs: `outs-fitted-v2`, RPS 2.0450 and 2.0117, 5.4–5.7% better than the trailing empirical baseline, with log score +0.26 to +0.34. Next: the PA-level removal hazard and joint K–outs simulation, judged against both. 2026 stays locked; the owner chose to score it once at the end.
+**Current step — 4D, removal model.** Forecasts cover starts whose pitcher has at least one earlier eligible start; debuts are excluded by policy (about 2% of starts). Strikeouts: `glm-4b+bf-v2`, RPS 1.2417 (2024) and 1.2422 (2025). Outs: `outs-fitted-v2`, RPS 2.0033 and 1.9700 against 2.1137 and 2.0798 for the trailing baseline. Calibration by experience is within about two points of nominal, so a hierarchical model is not needed for spread. Next: the PA-level removal hazard and joint K–outs simulation. 2026 stays locked.
 
 **Ordering principle** — Build a probabilistic projection engine first. Odds, DFS and simulation consume its distributions. No sportsbook prices are used in training or model selection.
 
@@ -293,6 +293,7 @@ Split-half reliability in 2024 justified the attempt: batter whiff per swing by 
 ## 4D · Workload, removal and joint simulation
 
 - [x] Fitted BF distribution for strikeouts (`pipeline/projections/models/workload.py`). Ridge regression for mean BF, fitted per fold, on trailing BF and pitches, last start's BF and pitches, starts so far this season (0 if the last start was in an earlier season), rest days, prior starts, K and walk rates and home. The shape is the training fold's empirical residuals shifted to each start's mean, so short starts keep their real frequency. Used by `glm-4b+bf-v1`.
+- [x] Eligibility: forecast only starts with at least one earlier eligible start (`pregame.forecastable`), and fit on the same population. Owner decision after the calibration check below; reports count `excluded_no_prior_start`.
 - [x] Trailing empirical outs distribution as the outs baseline: `mlb props evaluate --target outs`, model `outs-trailing-empirical-v1` (last ten starts plus three pseudo-starts at the earlier-days league distribution). Brier thresholds 12–21 outs.
 - [x] Fitted outs distribution, `outs-fitted-v2`: the same ridge mean and residual method as BF. Version 2 for both workload models draws residuals from the training starts in the same predicted-mean decile and adds day of year.
 - [ ] Removal hazard after each PA from pitch count, times through the order, score, outs, rest and recent workload. Distinguish game endings from manager removals.
@@ -330,6 +331,18 @@ Log score improves by −0.0002 to +0.0056 pooled, so that interval includes zer
 - Starter outs did not drift: 15.4–15.7 per start in every season 2022–2025. v1 was biased by month (−0.4 in March, +0.4 to +0.6 in September) and borrowed the long right tail of short-outing starts for deep-outing ones; 16+ outs forecasts of 50–60% came in at 48%.
 - v2 against v1, pooled: RPS −0.0283 to −0.0171 and log score +0.17 to +0.20. 16+ outs at 55% forecast now land at 51% (2024) and 52% (2025). Monthly bias is −0.1 to +0.4.
 - For strikeouts the v2 workload change is neutral (pooled RPS −0.0017 to +0.0012). One workload method serves both targets.
+
+### Calibration by experience and the debut exclusion
+
+Randomized PIT on 2024–2025 by career starts since 2022. Strikeouts: middle-80% hit rate 0.80–0.82 and PIT variance 0.079–0.083 in every bucket (0–4, 5–14, 15–39, 40+), so spread is right or slightly wide, including for pitchers with few starts. Outs is similar except debuts.
+
+Debut starts (no earlier start in history; 110 in 2024, 106 in 2025) were biased, not too narrow: 4.4 K forecast against 3.2–3.3 actual, 13.8 outs against 10.8, middle-80% hit rate 0.61–0.71. They average 61 pitches and 15–16 BF, and 28% end at six outs or fewer (call-ups, openers, spot starts). They had also been missing from the strikeout comparison set because the trailing benchmark cannot forecast them. Decision: exclude them from forecasts and training.
+
+| After exclusion | 2024 RPS | 2025 RPS |
+|---|---:|---:|
+| `glm-4b+bf-v2` | 1.2417 | 1.2422 |
+| `outs-fitted-v2` | 2.0033 | 1.9700 |
+| `outs-trailing-empirical-v1` | 2.1137 | 2.0798 |
 
 ## 4E · Model comparison and ensemble
 
@@ -389,3 +402,4 @@ The commands below use existing project tooling. The `mlb props audit` command i
 | 2026-12-13 | 4B | Matchup features with projected and actual lineups, centered interaction after an uncentered version tracked pitcher quality. Lineup and mix exposure accepted, interaction rejected; frozen `glm-4b-v1` RPS 1.2499 (2024) and 1.2479 (2025). `--lineups projected` is now the default. 87 tests passed and Ruff clean. | Decide 4D vs 4C; fit 4B priors in folds. |
 | 2026-12-13 | 4D | Added last-start and season-start-number features and a fold-fitted BF distribution. `glm-4b+bf-v1` beats `glm-4b-v1` by 0.0060 RPS pooled (−0.0097 to −0.0022). 88 tests passed and Ruff clean. | Outs baseline, then removal hazard and simulation. |
 | 2026-12-13 | 4D outs | `evaluate --target outs` with a trailing empirical baseline and fitted outs. Decile-conditional residuals and day of year fixed outs calibration (v2). `outs-fitted-v2` beats the trailing baseline by 0.097–0.142 RPS (2024) and 0.102–0.142 (2025). Owner kept 2026 locked until one final scoring. 89 tests passed and Ruff clean. | Removal hazard and joint simulation. |
+| 2026-12-13 | Eligibility | Calibration by experience is fine for strikeouts; debut starts were biased high. Owner excluded starts without an earlier eligible start from forecasts and training. 90 tests passed and Ruff clean. | Removal hazard and joint simulation. |
