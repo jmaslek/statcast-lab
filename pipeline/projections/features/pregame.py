@@ -203,6 +203,9 @@ def build_features(logs, start, end, *, window=10, team_window=30, prior_bf=100)
                 ]
             ],
             roll("fb_speed_sum", 1, pitcher).alias("last_fb_speed_sum"),
+            roll("pitches_thrown", 1, pitcher).alias("last_pitches"),
+            roll("batters_faced", 1, pitcher).alias("last_bf"),
+            c("game_pk").cum_count().over("pitcher_id", c("game_date").dt.year()).alias("season_starts_through_last"),
             roll("fb_speed_n", 1, pitcher).alias("last_fb_speed_n"),
             c("game_pk")
             .cum_count()
@@ -268,6 +271,11 @@ def build_features(logs, start, end, *, window=10, team_window=30, prior_bf=100)
         _rate(c("prior_pitches_thrown"), c("prior_starts"))
         .fill_null(_rate(c("league_pitches"), c("league_starts")))
         .alias("mean_pitches"),
+        # Starts earlier this season; 0 when the last eligible start was in a previous season.
+        pl.when(c("pitcher_last_date").dt.year() == c("game_date").dt.year())
+        .then(c("season_starts_through_last"))
+        .otherwise(0)
+        .alias("season_start_number"),
         ((c("game_date") - c("pitcher_last_date")).dt.total_days() - 1).alias(
             "rest_days"
         ),

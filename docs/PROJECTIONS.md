@@ -1,6 +1,6 @@
 # Statcast Lab prop system implementation plan
 
-**Current step — choose between 4D (workload) and 4C (hierarchical).** 4B is frozen as `glm-4b-v1`: the 4A model plus projected-lineup batter strikeout and whiff rates and the lineup's exposure to the pitcher's pitch mix. It beats `glm-4a-v1` by 0.0083 RPS pooled over 2024–2025 and the beta-binomial baseline by 2.0%. The pitch-type strength × weakness interaction adds nothing. Actual lineups would add another 0.005, so confirmed-lineup capture has measurable value. 2026 stays locked.
+**Current step — 4D, workload.** The best strikeout model is `glm-4b+bf-v1`: the 4B rate model with a fitted batters-faced distribution. RPS 1.2440 (2024) and 1.2417 (2025), 2.7% better than the original replay. Knowing the actual BF would still be worth about 0.033 more RPS. Next: an outs baseline, then the PA-level removal model and simulation. 2026 stays locked.
 
 **Ordering principle** — Build a probabilistic projection engine first. Odds, DFS and simulation consume its distributions. No sportsbook prices are used in training or model selection.
 
@@ -26,7 +26,7 @@ Pick the first unchecked item with its dependencies satisfied. Keep each change 
 | 4A | Advanced pitcher features | 3C | Frozen as `glm-4a-v1`; EWMA and hand splits open |
 | 4B | Batter matchup features with projected lineups | 4A | Frozen as `glm-4b-v1` |
 | 4C | Hierarchical Bayesian PA strikeout model | 4B, with 4D | |
-| 4D | Workload, removal and joint simulation (outs) | 3C | |
+| 4D | Workload, removal and joint simulation (outs) | 3C | In progress: fitted BF distribution accepted |
 | 4E | Model comparison and ensemble | 4A–4D | |
 | 5 | Fair prices and paper settlement | 0B and 4E | |
 | 6 | Daily Props page and prospective evaluation | 5 | |
@@ -292,12 +292,30 @@ Split-half reliability in 2024 justified the attempt: batter whiff per swing by 
 
 ## 4D · Workload, removal and joint simulation
 
+- [x] Fitted BF distribution for strikeouts (`pipeline/projections/models/workload.py`). Ridge regression for mean BF, fitted per fold, on trailing BF and pitches, last start's BF and pitches, starts so far this season (0 if the last start was in an earlier season), rest days, prior starts, K and walk rates and home. The shape is the training fold's empirical residuals shifted to each start's mean, so short starts keep their real frequency. Used by `glm-4b+bf-v1`.
 - [ ] Trailing empirical outs distribution as the outs baseline, scored in `evaluate`.
 - [ ] Removal hazard after each PA from pitch count, times through the order, score, outs, rest and recent workload. Distinguish game endings from manager removals.
 - [ ] Sequential simulation with PA outcomes from 4B/4C, updating lineup slot, count, outs and runners. Document approximations for substitutions, injuries and unusual endings.
 - [ ] Save joint draws or a seed and model bundle for K, outs, BF and pitches. Check impossible states, convergence across seeds, short-start frequency, marginal calibration and K–outs dependence.
 
 **Done when** the simulator beats both simple baselines on the same folds for each target. Keep the simpler forecast for any target where it does not.
+
+### Fitted BF, 2024 and 2025 with history from 2022
+
+| Paired RPS vs `glm-4b-v1` | 2024 | 2025 | Pooled, 95% |
+|---|---:|---:|---|
+| `glm-4b+bf-v1` | −0.0059 | −0.0061 | −0.0097 to −0.0022 |
+| Diagnostic: realized BF | −0.0428 | −0.0329 | −0.0494 to −0.0262 |
+
+Log score improves by −0.0002 to +0.0056 pooled, so that interval includes zero. Accepted on RPS, the predeclared primary metric. The fitted mean captures about 16% of the realized-BF gap; the rest is in-game variation that a removal model has to explain.
+
+| Strikeout model progression | 2024 RPS | 2025 RPS |
+|---|---:|---:|
+| Original replay (binomial over last BF) | 1.2761 | 1.2776 |
+| Beta-binomial | 1.2742 | 1.2753 |
+| `glm-4a-v1` pitcher features | 1.2588 | 1.2555 |
+| `glm-4b-v1` + lineup and mix | 1.2499 | 1.2479 |
+| `glm-4b+bf-v1` + fitted BF | 1.2440 | 1.2417 |
 
 ## 4E · Model comparison and ensemble
 
@@ -355,3 +373,4 @@ The commands below use existing project tooling. The `mlb props audit` command i
 | 2026-12-13 | 4A | Per-feature shrinkage accepted. Added 18 pitch metrics to the history query (feature version starter-v2) and five groups. Put-away and arsenal accepted on 2024 and 2025 pooled; swinging strike and command rejected; velocity neutral. Frozen `glm-4a-v1`: RPS 1.2588 (2024) and 1.2555 (2025) against 1.2742 and 1.2753. 82 tests passed and Ruff clean. | 4B projected lineups and batter features. |
 | 2026-12-13 | 0A and 1, 2026 | Backfill confirmed finished (no loader running). 2026 coverage only, no model scoring: all 2,429 scheduled games in pitches, plays and runners; no duplicate keys; 149 context mismatches; 40 unmatched plays; no join inflation. 4,858 starters reconciled, 24 mid-PA flags. Holdout confirmed eligible. | 4B. |
 | 2026-12-13 | 4B | Matchup features with projected and actual lineups, centered interaction after an uncentered version tracked pitcher quality. Lineup and mix exposure accepted, interaction rejected; frozen `glm-4b-v1` RPS 1.2499 (2024) and 1.2479 (2025). `--lineups projected` is now the default. 87 tests passed and Ruff clean. | Decide 4D vs 4C; fit 4B priors in folds. |
+| 2026-12-13 | 4D | Added last-start and season-start-number features and a fold-fitted BF distribution. `glm-4b+bf-v1` beats `glm-4b-v1` by 0.0060 RPS pooled (−0.0097 to −0.0022). 88 tests passed and Ruff clean. | Outs baseline, then removal hazard and simulation. |

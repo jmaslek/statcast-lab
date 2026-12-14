@@ -26,7 +26,7 @@ from pipeline.projections.evaluation.replay import (
     ranked_score,
 )
 from pipeline.projections.features.pregame import VERSION, build_features
-from pipeline.projections.models import glm
+from pipeline.projections.models import glm, workload as bf_model
 
 HOLDOUT_START = date(2026, 1, 1)
 BASELINE = "beta-binomial-v1"  # accepted in 3C; paired intervals compare against it
@@ -134,7 +134,7 @@ def beta_binomial(features, logs, fold_start):
     )
 
 
-def rate_glm(*groups, shrink_ratios=False):
+def rate_glm(*groups, shrink_ratios=False, workload=False):
     """Beta-binomial mixture whose rate comes from a fold-fitted binomial GLM over the given feature groups."""
     columns = [col for g in groups for col in glm.GROUPS[g]]
 
@@ -152,7 +152,14 @@ def rate_glm(*groups, shrink_ratios=False):
                 list(zip(train["strikeouts"], train["batters_faced"], rates(train).tolist()))
             )
         p = dict(zip(rows.select(KEY).iter_rows(), rates(rows).tolist()))
-        out = predict(features, logs, c, rate=lambda r: p[tuple(r[k] for k in KEY)]).select(*KEY, "pmf")
+        weights = None
+        if workload and train is not None:
+            mean_bf, residuals, _ = bf_model.fit_bf(train)
+            bf = dict(zip(rows.select(KEY).iter_rows(), mean_bf(rows).tolist()))
+            weights = lambda r: bf_model.bf_weights(bf[tuple(r[k] for k in KEY)], residuals)  # noqa: E731
+        out = predict(
+            features, logs, c, rate=lambda r: p[tuple(r[k] for k in KEY)], workload=weights
+        ).select(*KEY, "pmf")
         return out.with_columns(
             pl.lit(c, dtype=pl.Float64).alias("concentration"),
             pl.Series("coefficients", [beta.tolist()] * out.height, dtype=pl.List(pl.Float64)),
@@ -175,6 +182,8 @@ MODELS = {
     "glm-4a-v1": rate_glm(*GLM_4A, shrink_ratios=True),
     # Frozen 4B set; needs lineup features, otherwise skipped. Ablations in docs/PROJECTIONS.md.
     "glm-4b-v1": rate_glm(*GLM_4A, "lineup", "mix", shrink_ratios=True),
+    # 4D: fitted BF mean with empirical residual shape instead of the pitcher's last ten BF.
+    "glm-4b+bf-v1": rate_glm(*GLM_4A, "lineup", "mix", shrink_ratios=True, workload=True),
 }
 DIAGNOSTICS = {"diagnostic-oracle-bf": oracle_bf}
 

@@ -63,8 +63,9 @@ def matchup(pitcher, opponent, league):
     return 1 / (1 + math.exp(logit(league) - logit(pitcher) - logit(opponent)))
 
 
-def predict(features, logs, concentration=None, rate=None):
-    """rate: optional function from a feature row to K per BF, replacing the matchup rate."""
+def predict(features, logs, concentration=None, rate=None, workload=None):
+    """rate: optional function from a feature row to K per BF, replacing the matchup rate.
+    workload: optional function from a feature row to BF weights {bf: weight}, replacing history."""
     history = (
         logs.filter(
             ~pl.col("suspended").cast(pl.Boolean)
@@ -87,11 +88,14 @@ def predict(features, logs, concentration=None, rate=None):
             prev = next(history, None)
         if not league or row["league_k_rate"] is None:
             continue
-        weights = Counter(
-            by_game[g, row["pitcher_id"]] for g in row["history_game_ids"]
-        )
-        for n, count in league.items():
-            weights[n] += BF_PRIOR_STARTS * count / league.total()
+        if workload:
+            weights = workload(row)
+        else:
+            weights = Counter(
+                by_game[g, row["pitcher_id"]] for g in row["history_game_ids"]
+            )
+            for n, count in league.items():
+                weights[n] += BF_PRIOR_STARTS * count / league.total()
         p = (rate or (lambda r: matchup(r["pitcher_k_rate"], r["opponent_k_rate"], r["league_k_rate"])))(row)
         pmf = distribution(p, weights, concentration)
         cdf = list(accumulate(pmf))
