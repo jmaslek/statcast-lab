@@ -1,6 +1,6 @@
 # Statcast Lab prop system implementation plan
 
-**Current step — 4D, removal model and joint simulation.** Current models: strikeouts `glm-4b+bf+ramp-v1` (RPS 1.2402 in 2024, 1.2406 in 2025) and outs `outs-fitted-v3` (pooled RPS about 1.983). Debuts are excluded; a pitcher's first five starts each season are forecast but not bet. 2026 stays locked.
+**Current step — 4D done for now; next 4E (model comparison and ensemble) or 0B lineup capture.** Single-market forecasts: strikeouts `glm-4b+bf+ramp-v1` (RPS 1.2402 in 2024, 1.2406 in 2025), outs `outs-fitted-v3`. Joint K–outs questions: the PA simulation `sim-pa-v1`, which matches observed joint frequencies where multiplying marginals understates them by about 25%. Debuts are excluded; a pitcher's first five starts each season are forecast but not bet. 2026 stays locked.
 
 **Ordering principle** — Build a probabilistic projection engine first. Odds, DFS and simulation consume its distributions. No sportsbook prices are used in training or model selection.
 
@@ -26,7 +26,7 @@ Pick the first unchecked item with its dependencies satisfied. Keep each change 
 | 4A | Advanced pitcher features | 3C | Frozen as `glm-4a-v1`; EWMA and hand splits open |
 | 4B | Batter matchup features with projected lineups | 4A | Frozen as `glm-4b-v1` |
 | 4C | Hierarchical Bayesian PA strikeout model | 4B, with 4D | |
-| 4D | Workload, removal and joint simulation (outs) | 3C | In progress: fitted BF and outs distributions accepted |
+| 4D | Workload, removal and joint simulation (outs) | 3C | Done: marginals from fitted models, joints from `sim-pa-v1` |
 | 4E | Model comparison and ensemble | 4A–4D | |
 | 5 | Fair prices and paper settlement | 0B and 4E | |
 | 6 | Daily Props page and prospective evaluation | 5 | |
@@ -296,11 +296,32 @@ Split-half reliability in 2024 justified the attempt: batter whiff per swing by 
 - [x] Eligibility: forecast only starts with at least one earlier eligible start (`pregame.forecastable`), and fit on the same population. Owner decision after the calibration check below; reports count `excluded_no_prior_start`.
 - [x] Trailing empirical outs distribution as the outs baseline: `mlb props evaluate --target outs`, model `outs-trailing-empirical-v1` (last ten starts plus three pseudo-starts at the earlier-days league distribution). Brier thresholds 12–21 outs.
 - [x] Fitted outs distribution, `outs-fitted-v2`: the same ridge mean and residual method as BF. Version 2 for both workload models draws residuals from the training starts in the same predicted-mean decile and adds day of year.
-- [ ] Removal hazard after each PA from pitch count, times through the order, score, outs, rest and recent workload. Distinguish game endings from manager removals.
-- [ ] Sequential simulation with PA outcomes from 4B/4C, updating lineup slot, count, outs and runners. Document approximations for substitutions, injuries and unusual endings.
-- [ ] Save joint draws or a seed and model bundle for K, outs, BF and pitches. Check impossible states, convergence across seeds, short-start frequency, marginal calibration and K–outs dependence.
+- [x] PA outcomes, pitches per outcome and removal after each PA (`pipeline/projections/models/simulate.py`). Strikeout chance from `glm-4b+bf+ramp-v1`, drawn per outing from a beta with the fitted concentration; walk/HBP from the pitcher's walk rate shrunk with 200 BF; outs and pitches per PA type sampled from earlier starter PAs, with ball-in-play outs split by whether a double play is possible; baserunning outs between PAs added per baserunner. Removal: fold-fitted logistic hazard on pitch count, excess over the pitcher's norm, BF, third time through, inning end, baserunners overall and this inning, outs, rest, last start and ramp-up. Complete games are excluded from hazard training.
+- [x] Sequential simulation with inning boundaries and a 27-out end. Approximations: no base state or score, baserunners stand in for runs, no walk-offs or injuries.
+- [x] Deterministic seeds per fold and chunk; `simulate` returns joint draws of K, outs, BF and pitches. Checked: BF and pitch percentiles match actual (May 2025: BF 18/23/27 at the 10th/50th/90th percentile in both, pitches 71/90/102 vs 72/90/101), outs per BF 0.710 vs 0.715, and K–outs joint frequencies (below).
+- [ ] Outs bias of +0.19 per start over full seasons; joint draws are not yet saved in run outputs.
 
 **Done when** the simulator beats both simple baselines on the same folds for each target. Keep the simpler forecast for any target where it does not.
+
+### Simulation results, 2024 and 2025 with history from 2022
+
+Run with `mlb props evaluate --sim-events <export from mlb props starts --events>`.
+
+| `sim-pa-v1` against the current model, pooled | Paired RPS, 95% | Log score | Middle-80% (sim / current) | Mean bias |
+|---|---|---|---|---|
+| Strikeouts vs `glm-4b+bf+ramp-v1` | −0.0008 to +0.0032 (tie) | −0.0075 to −0.0023 | 0.802 / 0.810 | +0.11 K |
+| Outs vs `outs-fitted-v3` | +0.0108 to +0.0244 (worse) | +0.0071 to +0.0454 | 0.813 / 0.813 | +0.19 outs |
+
+Per the rule above, the fitted models stay for single markets. Joint outcomes, 2025 April–September, 4,624 starts:
+
+| Event | Observed | Simulation | Product of marginals |
+|---|---:|---:|---:|
+| 4+ K and 12+ outs | 0.651 | 0.665 | 0.632 |
+| 5+ K and 15+ outs | 0.448 | 0.447 | 0.394 |
+| 6+ K and 18+ outs | 0.208 | 0.213 | 0.162 |
+| 7+ K and 18+ outs | 0.147 | 0.151 | 0.106 |
+
+The simulation's Brier score is lower for every pair (for example 0.1493 vs 0.1517 at 6+ and 18+). Mean within-start correlation of K and outs in simulation is 0.41. Use the simulation for any combined K and outs quantity (same-game combinations, DFS points); multiplying marginals understates joint upside by about 25%.
 
 ### Fitted BF, 2024 and 2025 with history from 2022
 
@@ -418,3 +439,4 @@ The commands below use existing project tooling. The `mlb props audit` command i
 | 2026-12-13 | Eligibility | Calibration by experience is fine for strikeouts; debut starts were biased high. Owner excluded starts without an earlier eligible start from forecasts and training. 90 tests passed and Ruff clean. | Removal hazard and joint simulation. |
 | 2026-12-13 | Selection rule | Early-season bias found in starts 2–5 (+0.3 K, +0.3 to +0.6 outs), spread fine. Owner rule: keep forecasting and scoring them, but no paper selections on a pitcher's first five starts each season. Recorded under step 5. | Removal hazard and joint simulation; ramp-up term. |
 | 2026-12-13 | Ramp-up | Per-start indicators for a pitcher's first five starts in the workload model and rate GLM. Outs bias in starts 2–5 down to +0.07 to +0.39; strikeout bias to −0.04 to +0.17. New strikeout model `glm-4b+bf+ramp-v1`. 90 tests passed and Ruff clean. | Removal hazard and joint simulation. |
+| 2026-12-13 | 4D simulation | PA simulation with fold-fitted removal hazard. Workload matches actual percentiles; baserunning outs and double-play-conditional pools fixed an outs-per-BF gap. Ties the K model, loses to fitted outs on RPS, but gets joint K–outs frequencies right where the product of marginals understates them by about 25%. 93 tests passed and Ruff clean. | 4E comparison and ensemble, or 0B lineup capture. |
