@@ -1,0 +1,378 @@
+"""Walk-forward comparison of strikeout count distributions on identical starts.
+
+Folds are calendar months. A model may fit parameters only on starts dated before
+its fold's first day; daily updating from completed prior days is pregame-legal.
+"""
+
+import hashlib
+import json
+import math
+import random
+import subprocess
+from datetime import date, timedelta
+from itertools import accumulate
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+
+from pipeline.projections.evaluation.replay import (
+    KEY,
+    beta_binomial_log_pmf,
+    distribution,
+    matchup,
+    paired_interval,
+    predict,
+    ranked_score,
+)
+from pipeline.projections.features.pregame import VERSION, build_features
+from pipeline.projections.models import glm
+
+HOLDOUT_START = date(2026, 1, 1)
+BASELINE = "beta-binomial-v1"  # accepted in 3C; paired intervals compare against it
+THRESHOLDS = range(3, 10)  # P(K >= t), i.e. lines 2.5 through 8.5
+LOG_FLOOR = 1e-12
+
+
+def check_holdout(end, allow=False):
+    if end >= HOLDOUT_START and not allow:
+        raise ValueError(
+            f"{HOLDOUT_START.year} is the untouched holdout. Pass --holdout only for the final frozen evaluation."
+        )
+
+
+def baseline(features, logs, train_end):
+    return predict(features, logs).select(*KEY, "pmf")
+
+
+def trailing_poisson(features, logs, train_end):
+    """Poisson around the trailing mean K; the point benchmark as a distribution."""
+    rows = []
+    for key, m in zip(
+        features.select(KEY).iter_rows(), features["mean_k"], strict=True
+    ):
+        if m is None:
+            continue
+        pmf = [math.exp(-m) * m**k / math.factorial(k) for k in range(30)]
+        pmf[-1] += 1 - sum(pmf)
+        rows.append({**dict(zip(KEY, key)), "pmf": pmf})
+    return pl.DataFrame(rows, schema={**features.select(KEY).schema, "pmf": pl.List(pl.Float64)})
+
+
+def oracle_bf(features, logs, train_end):
+    """Diagnostic only: baseline K rate with the realized BF. Never a forecast."""
+    joined = features.join(logs.select(*KEY, "batters_faced"), on=KEY).drop_nulls(
+        ["batters_faced", "league_k_rate"]
+    )
+    rows = [
+        {
+            **{k: r[k] for k in KEY},
+            "pmf": distribution(
+                matchup(r["pitcher_k_rate"], r["opponent_k_rate"], r["league_k_rate"]),
+                {r["batters_faced"]: 1},
+            ),
+        }
+        for r in joined.iter_rows(named=True)
+    ]
+    return pl.DataFrame(rows, schema={**features.select(KEY).schema, "pmf": pl.List(pl.Float64)})
+
+
+CONCENTRATIONS = [10 * 1.25**i for i in range(32)]  # 10 to about 10,000 BF-equivalents
+
+
+def training_frame(logs, fold_start):
+    """Pregame features and labels for every start before the fold, or None."""
+    train = logs.filter(pl.col("game_date") < fold_start)
+    if train.is_empty():
+        return None
+    try:
+        feats = build_features(train, train["game_date"].min(), fold_start - timedelta(days=1))
+    except ValueError:
+        return None
+    rows = (
+        feats.join(train.select(*KEY, "strikeouts", "batters_faced"), on=KEY)
+        .drop_nulls(["league_k_rate", "batters_faced", "strikeouts"])
+        .filter(pl.col("batters_faced") > 0)
+    )
+    return rows if rows.height else None
+
+
+def concentration_mle(data):
+    """Best rate concentration for (K, realized BF, rate) triples, or None when binomial fits best.
+
+    BF uncertainty is handled by the mixture at forecast time; this fits only the
+    extra spread in the strikeout rate.
+    """
+
+    def binomial(k, n, p):
+        return math.log(math.comb(n, k)) + k * math.log(p) + (n - k) * math.log1p(-p)
+
+    best, best_ll = None, sum(binomial(k, n, p) for k, n, p in data)
+    for c in CONCENTRATIONS:
+        ll = sum(beta_binomial_log_pmf(k, n, p, c) for k, n, p in data)
+        if ll > best_ll:
+            best, best_ll = c, ll
+    return best
+
+
+def fit_concentration(logs, fold_start):
+    rows = training_frame(logs, fold_start)
+    if rows is None:
+        return None
+    return concentration_mle(
+        [
+            (r["strikeouts"], r["batters_faced"], matchup(r["pitcher_k_rate"], r["opponent_k_rate"], r["league_k_rate"]))
+            for r in rows.iter_rows(named=True)
+        ]
+    )
+
+
+def beta_binomial(features, logs, fold_start):
+    c = fit_concentration(logs, fold_start)
+    return predict(features, logs, c).select(*KEY, "pmf").with_columns(
+        pl.lit(c, dtype=pl.Float64).alias("concentration")
+    )
+
+
+def rate_glm(*groups):
+    """Beta-binomial mixture whose rate comes from a fold-fitted binomial GLM over the given feature groups."""
+    columns = [col for g in groups for col in glm.GROUPS[g]]
+
+    def model(features, logs, fold_start):
+        rows = glm.design(features.drop_nulls("league_k_rate"))
+        train = training_frame(logs, fold_start)
+        c, beta = None, np.zeros(len(columns) + 1)
+        if train is None:
+            rates = lambda f: 1 / (1 + np.exp(-f["offset"].to_numpy()))  # noqa: E731
+        else:
+            train = glm.design(train)
+            rates, beta = glm.fit_rates(train, columns)
+            # shortcut: concentration uses in-sample rates; fine at thousands of starts per few coefficients.
+            c = concentration_mle(
+                list(zip(train["strikeouts"], train["batters_faced"], rates(train).tolist()))
+            )
+        p = dict(zip(rows.select(KEY).iter_rows(), rates(rows).tolist()))
+        out = predict(features, logs, c, rate=lambda r: p[tuple(r[k] for k in KEY)]).select(*KEY, "pmf")
+        return out.with_columns(
+            pl.lit(c, dtype=pl.Float64).alias("concentration"),
+            pl.Series("coefficients", [beta.tolist()] * out.height, dtype=pl.List(pl.Float64)),
+        )
+
+    model.columns = ["intercept", *columns]
+
+    return model
+
+
+MODELS = {
+    "empirical-bf-binomial-v1": baseline,
+    "trailing-poisson": trailing_poisson,
+    BASELINE: beta_binomial,
+    "glm-recal-v1": rate_glm("recal"),
+    "glm-recal-pitch-v1": rate_glm("recal", "pitch"),
+    "glm-recal-pitch-context-v1": rate_glm("recal", "pitch", "context"),
+}
+DIAGNOSTICS = {"diagnostic-oracle-bf": oracle_bf}
+
+
+def pmf_scores(pmf, k, u):
+    cdf = list(accumulate(pmf))
+
+    def F(x):
+        return 0.0 if x < 0 else (cdf[x] if x < len(cdf) else 1.0)
+
+    mass = pmf[k] if k < len(pmf) else 0.0
+    quantile = lambda q: next((i for i, x in enumerate(cdf) if x >= q), len(cdf))  # noqa: E731
+    return {
+        "expected_k": sum(i * p for i, p in enumerate(pmf)),
+        "ranked_score": ranked_score(pmf, k),
+        "log_score": math.log(max(mass, LOG_FLOOR)),
+        "zero_mass": mass <= 0,
+        "pit": F(k - 1) + u * (F(k) - F(k - 1)),
+        "covered_80": quantile(0.1) <= k <= quantile(0.9),
+        **{f"p_{t}_plus": 1 - F(t - 1) for t in THRESHOLDS},
+    }
+
+
+def _git_revision():
+    def run(*args):
+        try:
+            return subprocess.run(
+                ["git", *args], capture_output=True, text=True, check=True
+            ).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+
+    return {"commit": run("rev-parse", "HEAD"), "dirty": bool(run("status", "--porcelain"))}
+
+
+def evaluate(logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout=False):
+    check_holdout(end, allow_holdout)
+    logs = logs.filter(pl.col("game_date") <= end).sort(KEY)
+    features = build_features(logs, start, end)
+    models = {**MODELS, **(DIAGNOSTICS if diagnostics else {})}
+
+    forecasts = []
+    for month in features["game_date"].dt.truncate("1mo").unique().sort():
+        fold = features.filter(pl.col("game_date").dt.truncate("1mo") == month)
+        for name, model in models.items():
+            try:
+                out = model(fold, logs, month)
+            except ValueError:  # no eligible history in this fold
+                continue
+            forecasts.append(
+                out.with_columns(pl.lit(name).alias("model"), pl.lit(month).alias("fold"))
+            )
+    forecasts = pl.concat(forecasts, how="diagonal_relaxed")
+
+    attempted = {name: forecasts.filter(pl.col("model") == name).height for name in models}
+    common = (
+        forecasts.group_by(KEY)
+        .agg(pl.col("model").n_unique().alias("n"))
+        .filter(pl.col("n") == len(models))
+        .select(KEY)
+        .sort(KEY)
+    )
+    rng = random.Random(seed)
+    common = common.with_columns(pl.Series("u", [rng.random() for _ in range(common.height)]))
+    labelled = (
+        forecasts.join(common, on=KEY)
+        .join(logs.select(*KEY, "strikeouts"), on=KEY, validate="m:1")
+        .join(features.select(*KEY, "prior_starts"), on=KEY)
+        .sort("model", *KEY)
+    )
+    if labelled.is_empty():
+        raise ValueError("No start was forecast by every model")
+    metrics = pl.DataFrame(
+        [pmf_scores(p, k, u) for p, k, u in labelled.select("pmf", "strikeouts", "u").iter_rows()]
+    )
+    scored = pl.concat([labelled.drop("pmf", "u", "coefficients", strict=False), metrics], how="horizontal").with_columns(
+        (pl.col("expected_k") - pl.col("strikeouts")).abs().alias("absolute_error"),
+        pl.col("game_date").dt.year().alias("season"),
+        pl.col("prior_starts")
+        .cut([0, 4, 9], labels=["0", "1-4", "5-9", "10 (full window)"])
+        .cast(pl.String)
+        .alias("experience"),
+        pl.col("fold").dt.strftime("%Y-%m").alias("month"),
+    )
+
+    c = pl.col
+    brier = [
+        (c(f"p_{t}_plus") - (c("strikeouts") >= t).cast(pl.Float64)).pow(2).mean().alias(f"brier_{t}_plus")
+        for t in THRESHOLDS
+    ]
+    summary_aggs = [
+        pl.len().alias("n"),
+        c("absolute_error").mean().alias("mae"),
+        c("ranked_score").mean(),
+        c("log_score").mean(),
+        c("zero_mass").sum().alias("zero_mass_count"),
+        c("covered_80").mean().alias("coverage_80"),
+        *brier,
+    ]
+    summary = scored.group_by("model").agg(summary_aggs).sort("ranked_score")
+    segments = pl.concat(
+        [
+            scored.group_by("model", c(seg).alias("value"))
+            .agg(summary_aggs[:4])
+            .with_columns(pl.lit(seg).alias("segment"))
+            for seg in ("season", "month", "experience")
+        ],
+        how="vertical_relaxed",
+    ).sort("segment", "value", "model")
+    pit = (
+        scored.group_by("model", (c("pit") * 10).floor().clip(0, 9).cast(pl.Int8).alias("bin"))
+        .agg(pl.len().alias("n"))
+        .sort("model", "bin")
+    )
+    reliability = pl.concat(
+        [
+            scored.group_by(
+                "model", (c(f"p_{t}_plus") * 10).floor().clip(0, 9).cast(pl.Int8).alias("decile")
+            )
+            .agg(
+                pl.len().alias("n"),
+                c(f"p_{t}_plus").mean().alias("forecast"),
+                (c("strikeouts") >= t).mean().alias("observed"),
+            )
+            .with_columns(pl.lit(t).alias("threshold"))
+            for t in THRESHOLDS
+        ]
+    ).sort("model", "threshold", "decile")
+
+    base = scored.filter(c("model") == BASELINE).select(*KEY, "ranked_score", "log_score")
+    paired = {}
+    for name in models:
+        if name == BASELINE:
+            continue
+        both = scored.filter(c("model") == name).join(base, on=KEY, suffix="_base")
+        paired[name] = {
+            "ranked_score_minus_baseline_95pct": paired_interval(
+                both, seed, "ranked_score", "ranked_score_base"
+            ),
+            "log_score_minus_baseline_95pct": paired_interval(
+                both, seed, "log_score", "log_score_base"
+            ),
+        }
+
+    path.mkdir(parents=True, exist_ok=False)
+    logs.write_parquet(path / "inputs.parquet")
+    forecasts.write_parquet(path / "forecasts.parquet")  # no observed results
+    scored.write_parquet(path / "scores.parquet")
+    for name, frame in [("segments", segments), ("pit", pit), ("reliability", reliability)]:
+        frame.write_csv(path / f"{name}.csv")
+    report = {
+        "manifest": {
+            "revision": _git_revision(),
+            "source_sha256": hashlib.sha256(
+                b"".join(
+                    p.read_bytes()
+                    for p in sorted(Path(__file__).parents[1].rglob("*.py"))
+                )
+            ).hexdigest(),
+            "inputs_sha256": hashlib.sha256((path / "inputs.parquet").read_bytes()).hexdigest(),
+            "label_hash": hashlib.sha256("".join(sorted(logs["source_hash"])).encode()).hexdigest(),
+            "feature_version": VERSION,
+            "mode": "retrospective",
+            "history_start": str(logs["game_date"].min()),
+            "start": str(start),
+            "end": str(end),
+            "folds": "calendar months; fitted parameters use starts before the fold, daily updates use prior days",
+            "seed": seed,
+            "holdout_start": str(HOLDOUT_START),
+            "holdout_used": end >= HOLDOUT_START,
+        },
+        "primary_metric": "ranked_score (lower is better)",
+        "baseline": BASELINE,
+        "diagnostics": sorted(DIAGNOSTICS) if diagnostics else [],
+        "scheduled_sample": features.height,
+        "forecast_by_model": attempted,
+        "common_starts": common.height,
+        "glm_coefficients_by_fold": {
+            name: {
+                "columns": model.columns,
+                "folds": {
+                    str(f): b
+                    for f, b in forecasts.filter(pl.col("model") == name)
+                    .group_by("fold")
+                    .agg(pl.col("coefficients").first())
+                    .sort("fold")
+                    .iter_rows()
+                },
+            }
+            for name, model in models.items()
+            if hasattr(model, "columns")
+        },
+        "fitted_concentration_by_fold": {
+            str(m): c
+            for m, c in forecasts.filter(pl.col("model") == BASELINE)
+            .group_by("fold")
+            .agg(pl.col("concentration").first())
+            .sort("fold")
+            .iter_rows()
+        },
+        "summary": summary.to_dicts(),
+        "paired_vs_baseline": paired,
+        "coverage_note": "central 80% interval of a discrete distribution; expect above 0.80",
+    }
+    (path / "report.json").write_text(json.dumps(report, indent=2, default=str) + "\n")
+    return report

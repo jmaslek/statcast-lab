@@ -1,3 +1,5 @@
+import json
+from collections import Counter
 from datetime import date, timedelta
 
 import click
@@ -20,15 +22,163 @@ from pipeline.compute.woba import compute_woba_for_season
 from pipeline.compute.abs_challenges import compute_abs_challenges
 from pipeline.db import get_client
 from pipeline.ingest.abs import load_abs
-from pipeline.ingest.plays import load_plays
+from pipeline.ingest.plays import fetch_schedule, load_plays
 from pipeline.ingest.players import load_players, load_teams
 from pipeline.ingest.statcast import fetch_and_load
+from pipeline.projections.audit import audit_season
 from pipeline.schema import create_all_tables
 
 
 @click.group()
 def cli() -> None:
     """MLB data pipeline CLI."""
+
+
+@cli.group()
+def props() -> None:
+    """Player projection research."""
+
+
+@props.command()
+@click.option("--season", required=True, type=click.IntRange(1900, 2100))
+@click.option("--month", type=click.IntRange(1, 12), help="Limit checks to one month.")
+def audit(season: int, month: int | None) -> None:
+    """Report regular-season coverage and pitch/play alignment as JSON."""
+    try:
+        client = get_client()
+        try:
+            report = audit_season(client, fetch_schedule, season, month)
+        finally:
+            client.close()
+    except Exception as exc:
+        raise click.ClickException(f"Coverage audit failed: {exc}") from exc
+    click.echo(json.dumps(report, indent=2, sort_keys=True))
+    if not report["complete"]:
+        raise click.ClickException("Partial audit. See monthly errors in the JSON report.")
+
+
+@props.command("starts")
+@click.option("--start", required=True, type=click.DateTime(formats=["%Y-%m-%d"]))
+@click.option("--end", required=True, type=click.DateTime(formats=["%Y-%m-%d"]))
+@click.option("--refresh", is_flag=True, help="Fetch official MLB box scores before checking local data.")
+@click.option("--events", type=click.Path(dir_okay=False), help="Write starter workload to a new Parquet file.")
+def starts(start, end, refresh, events):
+    """Reconcile starter logs with local pitch, play and runner data."""
+    from pathlib import Path
+
+    from pipeline.ingest.boxscores import load_starts
+    from pipeline.projections.datasets.starts import reconcile, starter_events
+
+    if start > end:
+        raise click.UsageError("Start must be on or before end.")
+    if events and Path(events).exists():
+        raise click.UsageError("Choose a new output file.")
+    with get_client() as client:
+        result = {}
+        if refresh:
+            result["load"] = load_starts(client, start.date(), end.date())
+        try:
+            labels, rows = starter_events(client, start.date(), end.date())
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+        checks = reconcile(labels, rows)
+        result["starts"] = labels.height
+        result["games"] = labels["game_pk"].n_unique()
+        result["events"] = rows.height
+        result["flags"] = checks.sort(["game_pk","pitcher_id","reason"]).to_dicts() if checks.height else []
+        result["flag_counts"] = dict(Counter(r["reason"] for r in result["flags"]))
+        if events:
+            if rows.is_empty():
+                raise click.ClickException("No workload events to export.")
+            rows.write_parquet(events)
+        click.echo(json.dumps(result, indent=2))
+        if any(r["reason"] != "mid_pa_change" for r in result["flags"]):
+            raise click.ClickException("Starter reconciliation has unresolved discrepancies.")
+
+
+@props.command("features")
+@click.option("--start", required=True, type=click.DateTime(formats=["%Y-%m-%d"]))
+@click.option("--end", required=True, type=click.DateTime(formats=["%Y-%m-%d"]))
+@click.option("--output", required=True, type=click.Path(dir_okay=False))
+def features(start, end, output):
+    """Export retrospective, prior-day starter features as Parquet."""
+    from pipeline.projections.features.pregame import build_features, load_history
+
+    with get_client() as client:
+        try:
+            frame = build_features(load_history(client, end.date()), start.date(), end.date())
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+    try:
+        with open(output, "xb") as stream:
+            frame.write_parquet(stream)
+    except OSError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps({
+        "starts": frame.height,
+        "no_prior_start": int((frame["prior_starts"] == 0).sum()),
+        "lineup_source": dict(Counter(frame["lineup_source"])),
+        "output": output,
+    }, indent=2))
+
+
+@props.command("replay")
+@click.option("--start", required=True, type=click.DateTime(formats=["%Y-%m-%d"]))
+@click.option("--end", required=True, type=click.DateTime(formats=["%Y-%m-%d"]))
+@click.option("--output", required=True, type=click.Path(file_okay=False))
+@click.option("--history-start", type=click.DateTime(formats=["%Y-%m-%d"]), help="Earliest date allowed in the training history.")
+@click.option("--holdout", is_flag=True, help="Allow the reserved holdout season. Final frozen evaluation only.")
+def replay_starts(start, end, output, history_start, holdout):
+    """Replay a historical date range into a new directory. 6+ K is hypothetical."""
+    from pathlib import Path
+
+    from pipeline.projections.evaluation.compare import check_holdout
+    from pipeline.projections.evaluation.replay import replay
+    from pipeline.projections.features.pregame import load_history
+
+    try:
+        check_holdout(end.date(), holdout)
+        with get_client() as client:
+            logs = load_history(client, end.date())
+        if history_start:
+            if history_start > start:
+                raise click.UsageError("History must begin on or before the first replay date.")
+            logs = logs.filter(logs["game_date"] >= history_start.date())
+        report = replay(logs, start.date(), end.date(), Path(output))
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(report, indent=2))
+
+
+@props.command("evaluate")
+@click.option("--start", required=True, type=click.DateTime(formats=["%Y-%m-%d"]))
+@click.option("--end", required=True, type=click.DateTime(formats=["%Y-%m-%d"]))
+@click.option("--output", required=True, type=click.Path(file_okay=False))
+@click.option("--history-start", type=click.DateTime(formats=["%Y-%m-%d"]), help="Earliest date allowed in the training history.")
+@click.option("--no-diagnostics", is_flag=True, help="Skip the realized-BF diagnostic.")
+@click.option("--holdout", is_flag=True, help="Allow the reserved holdout season. Final frozen evaluation only.")
+def evaluate_models(start, end, output, history_start, no_diagnostics, holdout):
+    """Compare strikeout distributions on identical starts with monthly walk-forward folds."""
+    from pathlib import Path
+
+    from pipeline.projections.evaluation.compare import check_holdout, evaluate
+    from pipeline.projections.features.pregame import load_history
+
+    try:
+        check_holdout(end.date(), holdout)
+        if history_start and history_start > start:
+            raise click.UsageError("History must begin on or before the first evaluation date.")
+        with get_client() as client:
+            logs = load_history(client, end.date())
+        if history_start:
+            logs = logs.filter(logs["game_date"] >= history_start.date())
+        report = evaluate(
+            logs, start.date(), end.date(), Path(output),
+            diagnostics=not no_diagnostics, allow_holdout=holdout,
+        )
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps({k: report[k] for k in ("common_starts", "forecast_by_model", "summary", "paired_vs_baseline")}, indent=2, default=str))
 
 
 @cli.command("init-db")

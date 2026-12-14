@@ -1,0 +1,308 @@
+# Statcast Lab prop system implementation plan
+
+**Current step — 4A, new pitcher features.** The evaluation harness (3B) and dispersion fix (3C) are done. The beta-binomial is the new baseline. A fold-fitted binomial GLM over existing features beats it by 0.017 RPS (1.3%) on 2025. Next, add per-feature shrinkage (the GLM is worse than baseline for pitchers with 1–4 prior starts), then the new pitch-level feature groups one at a time. 2026 is loaded but locked behind `--holdout`.
+
+**Ordering principle** — Build a probabilistic projection engine first. Odds, DFS and simulation consume its distributions. No sportsbook prices are used in training or model selection.
+
+**First milestone** — Replay one historical MLB regular-season slate. For each eligible starting pitcher, show a pregame strikeout distribution, the probability of 6+ strikeouts, the observed result and the information available at prediction time. Use 5.5 as a fixed research threshold, clearly labeled as hypothetical unless an actual quote exists.
+
+**First product release** — A daily Props page with strikeout and outs distributions, timestamped market comparisons, and a paper ledger that can be replayed after settlement. Defer DFS, batter props, automated wagering and full-game simulations.
+
+**Priority** — Nailing the distribution comes first. Market capture (0B) is last, with an optional low-effort trial in the first weeks of the 2027 season. Paper returns stay blank until then.
+
+## How to use this plan
+
+Pick the first unchecked item with its dependencies satisfied. Keep each change small enough to review independently. Check it off after its tests pass, record evidence in the work log and update the current step. Mark unavailable integration checks as pending. Track market capture alongside modeling as soon as a usable source is available.
+
+| Step | Deliverable | Requires | Status |
+|---|---|---|---|
+| 0A | Coverage and join audit | Existing ClickHouse data or fixtures | 2025 done; other seasons pending |
+| 0B | Pregame lineup and price snapshots | Source access or fixture importer | Deferred; optional trial early 2027 season |
+| 1 | Official starter results and reconciled events | 0A | Done |
+| 2 | Pregame features | 1 | Done except lineups |
+| 3 | Replayable strikeout baseline | 2 | Done |
+| 3B | Walk-forward evaluation harness | 3 | Done |
+| 3C | Error decomposition, dispersion, warm start | 3B | Done; warm default pending 2023–2024 audits |
+| 4A | Advanced pitcher features | 3C | In progress: GLM vehicle and existing features done |
+| 4B | Batter matchup features with projected lineups | 4A | |
+| 4C | Hierarchical Bayesian PA strikeout model | 4B, with 4D | |
+| 4D | Workload, removal and joint simulation (outs) | 3C | |
+| 4E | Model comparison and ensemble | 4A–4D | |
+| 5 | Fair prices and paper settlement | 0B and 4E | |
+| 6 | Daily Props page and prospective evaluation | 5 | |
+| 7 | Walks, hits and batter markets | Stable 4E | |
+
+## 0A · Audit the data first
+
+- [x] Add a read-only `mlb props audit --season YYYY` command in `pipeline/cli.py`. Put queries and checks in `pipeline/projections/audit.py`. Use `pipeline/db.py` for ClickHouse access.
+- [x] Compare completed regular-season games from `pipeline/ingest/plays.py` with distinct game IDs in `pitches`, `game_plays` and `play_runners`. Report counts by season and month, missing games, duplicates and null IDs. A game without runner events warrants inspection, not automatic exclusion.
+- [x] Test pitch uniqueness on game, at-bat and pitch number. Verify how Statcast at-bat numbers map to StatsAPI play indices using batter, pitcher and inning. Count ambiguous and unmatched rows before joining. Check for row multiplication after joins.
+- [x] Add deterministic tests covering a duplicate pitch, a missing game, two games on the same date and an unmatched play. Report missing sources separately from valid zero counts.
+- [ ] Run on one month and then all available seasons. Record coverage, exclusions, recommended backfills and a candidate holdout here. Do not automatically backfill or mutate existing analytics tables.
+
+**Done when** a second run on unchanged inputs produces the same counts, and every discrepancy is quantified. If ClickHouse is unavailable, finish the fixture tests and keep the live audit open.
+
+### Run and interpret the audit
+
+```sh
+uv run mlb props audit --season 2025 --month 4 > /tmp/props-2025-04.json
+uv run mlb props audit --season 2025 > /tmp/props-2025.json
+```
+
+Repeat the second command for each available season. Compare two runs on unchanged inputs. The command reads ClickHouse and the MLB schedule without writing to either. The JSON summary covers the requested period, with distinct game IDs across months. Monthly details list missing and extra IDs. A missing runner record is a review flag.
+
+- `complete` means all sources responded. Inspect discrepancies even when true. Missing tables or failed queries yield partial JSON and a nonzero exit. An unreachable database stops the command before any report is produced.
+- `alignment_by_offset` tests whether play index equals Statcast at-bat number minus 0 or 1. Compare unique matches after checking batter, pitcher and inning. Context mismatches are a subset of unmatched pitches. Investigate substitutions and plays without pitches before excluding data.
+- `extra_join_rows` measures inflation from joining on game and adjusted index alone. Duplicate rows count copies beyond the first per key. Raw reads include unmerged ClickHouse replacements, so inspect duplicates before recommending a backfill.
+- Game counts establish presence only. Phase 1 reconciles within-game completeness against official results.
+
+### April 2025 pilot and historical load
+
+Two equivalent runs returned 391 distinct games in each source, 114,767 pitches, 29,457 plays and 38,572 runner records. No duplicate keys, null or zero IDs, or extra join rows. Two games completed early due to rain (778189 and 778370) required accepting final status FR.
+
+Use `game_pk` and `at_bat_number = at_bat_index + 1`. The zero offset produced no full context matches. Offset one matched 114,733 pitches on batter, pitcher and inning. Flag 25 pitcher mismatches across 11 at-bats and 9 batter mismatches across 3 at-bats. Six plays lacked a full context match, five involving baserunning outs and one strikeout. Retain them for Phase 1 reconciliation.
+
+The historical loader uses a local writer lock, skips existing game IDs independently per table and checks for missing IDs at season end. It includes pitches, plays, runner events and both starter labels. Downloads use five workers, 10s connect and 45s read timeouts (30s for the schedule), and up to three attempts on transient errors. After the first pass it rechecks incomplete seasons once. It cannot detect partial rows within a game. Check `/tmp/statcast-backfill-2021-2026.log` and confirm the previous job stopped before restarting. Never overlap this with the append-only pitch backfill.
+
+```sh
+uv run python -m pipeline.projections.backfill 2025 2024 2023 2022 2021 2026
+```
+
+This session used temporary SOCKS dependencies (`socksio`, `pysocks`) for the environment proxy. After ingestion, repeat the audit for each season. Treat 2026 as a provisional holdout pending coverage checks.
+
+## 0B · Start preserving pregame information
+
+- [ ] Assess provider coverage, historical depth, cost, retention rights, timestamps and market identifiers before choosing a feed. Start with a file importer and saved test fixtures. Keep credentials outside the repo.
+- [ ] Capture schedule revisions, probable starters and projected or confirmed batting orders. Store game ID, source, source event time when available, first observed UTC time and status. Preserve revisions.
+- [ ] Capture both sides of each offer with book, provider event and player IDs, normalized MLB IDs, market, line, side, original price, decimal price, quote time, observation time and offer status. Retain alternative lines separately.
+- [ ] Resolve IDs by game and participant. Quarantine ambiguous names, doubleheaders and unmapped events. Deduplicate retries without losing genuine quote changes.
+
+**Done when** a replay can retrieve the last eligible snapshot at a cutoff, reject a later change and reproduce an earlier price after reimport. If historical quotes are unavailable, continue model evaluation and start prospective capture. Leave historical returns blank.
+
+## 1 · Build trusted outcomes
+
+- [x] Add `pipeline/ingest/boxscores.py` and `pipeline/projections/datasets/`. Register new ClickHouse tables in `pipeline/schema.py`. Preserve source versions or checksums for corrections.
+- [x] Build `pitcher_game_logs` from official box scores, one starter per game and fielding team. Include game, date, team, opponent, home/away, pitcher, handedness, K, outs, BF, pitches, walks, hits, HR and earned runs. Convert baseball innings to integer outs, so 5.2 means 17. Keep unknowns null.
+- [x] Derive plate appearances and workload events from plays, runner movements and pitches. Track pitcher changes within a PA, cumulative pitches, outs, score and times through the order. Keep state before each decision separate from the next outcome.
+- [x] Reconcile derived totals against official results. Flag openers, bulk relievers, shortened or suspended games, early exits and missing tracking. Keep genuine short starts. Never exclude a starter based on a poor realized workload.
+- [x] Test dropped third strikes, strikeout double plays, pickoffs, intentional walks, interference, mid-PA substitutions, zero-out starts and corrected games.
+
+**Done when** each eligible completed game has two distinct team starter records, all official K and outs agree with stored labels, and derived discrepancies have reason codes and counts. Rebuilding the same range must leave logical row counts unchanged.
+
+### Starter log workflow
+
+Run `uv run mlb init-db` once to register the new table. Use `FINAL` when reading `pitcher_game_logs`. Each game and side has a versioned starter label. Rerunning a refresh compares source hashes and inserts only new or corrected rows.
+
+```sh
+uv run mlb props starts --start 2025-04-01 --end 2025-04-30 --refresh
+uv run mlb props starts --start 2025-04-01 --end 2025-04-30 --events /tmp/starter-events.parquet
+```
+
+Without `--refresh`, checks use local data only. The optional Parquet export is one row per starter and play segment, including runner-only events. Only use pre-event columns at a decision point. The inning score is represented by the game score entering each play. Order pass is estimated from prior BF. A mid-PA change is informational. Other flags exit nonzero, including if the requested export has already been written. Filter out missing tracking before using pitch counts or their cumulative values.
+
+Short starts (under nine outs) are retained. A start of six outs or fewer followed by a reliever recording nine or more outs is a possible opener. These are retrospective review flags, never pregame inputs. Exclude suspended games from historical features until their actual completion is known. Game 777861 began May 19 and resumed May 21. The resumed backfill recovered all 332 pitch rows and verified starter totals of 42 and 53. Joining on game ID avoids splitting resumed games by date.
+
+### Validation on March 18 through June 23, 2025
+
+- 1,174 games, 2,348 distinct game/team starters, 52,218 starter play segments. Every official strikeout, out and BF total matched. All 2,348 pitch totals matched after recovering game 777861.
+- 12 mid-PA changes flagged. Five inherited walks and three advisory or steal events accounted for the initial eight BF differences.
+- April alone had 782 starts and 17,403 segments. Repeated refreshes inserted zero additional rows. All four totals matched on all starts.
+
+## 2 · Make pregame features reproducible
+
+- [x] Define the first forecast cutoff as 60 minutes before scheduled first pitch using the schedule known then. Store UTC `as_of`, forecast mode, starter status and feature version. In historical data without publication times, use a separate retrospective mode with prior completed days only, excluding unresolved suspended games.
+- [x] Build rolling Polars features in `pipeline/projections/features/`. Start with shrunk pitcher K/BF, opposing team K rate by handedness, trailing BF and pitch counts, days of rest and league context. Fit shrinkage and fallback rates on training data only.
+- [x] Reuse definitions from `pipeline/compute/arsenal.py` and `platoon_splits.py`. Recompute from eligible history. The current season tables and materialized views can include future games.
+- [ ] Use lineup features only when available by the cutoff. Fall back to team rates and expose that choice. Keep actual starter and lineup analyses separately labeled if pregame records are missing.
+- [x] Test a rookie, an early-season start, a same-day doubleheader, a late scratch and a future-data mutation. Appending future games or late announcements must leave prior features unchanged.
+
+**Done when** one forecast can be traced back to eligible inputs and reproduced from a clean run. Never mix retrospective forecasts into prospective paper results.
+
+### Retrospective v1
+
+The feature builder uses actual starters. UTC midnight is a date boundary, not a verified publication timestamp. Restrict history to strictly earlier game dates. Exclude suspended starts and starts lacking official BF or pitch counts from historical windows. Retain these games as forecast targets. The cutoff helper accepts full timestamped revisions at least 60 minutes before the known scheduled time. Live lineup capture and batter-level features are still pending.
+
+Use the last 10 eligible starts per pitcher and the last 30 opposing team games against starters of the same hand. Both K rates receive a fixed prior of 100 BF at the expanding league starter rate. Cold starts use the league rate, or remain unavailable before the first prior game. The workload features include rest days since the last eligible start, ignoring relief work. Incomplete tracking excludes that start from pitch metrics only. Four-seam velocity, usage, whiff and CSW features are available for later experiments.
+
+```sh
+uv run mlb props features --start 2025-04-01 --end 2025-04-30 --output /tmp/april-features.parquet
+```
+
+## 3 · Ship the first historical replay
+
+- [x] Implement a trailing-start mean as a point benchmark. For a distributional baseline, sample BF from prior starts with a league fallback and mix binomial K distributions over BF using a shrunk league-adjusted matchup rate. Never supply realized BF.
+- [x] Save the discrete probability mass function, expected K, quantiles and P(K ≥ 6). Test nonnegative mass summing to one, monotone tails, cold starts and deterministic reruns.
+- [x] Build expanding-window evaluation in `pipeline/projections/evaluation/`. Moved to 3B.
+- [x] Compare on identical starts with paired intervals. Moved to 3B.
+- [x] Persist a run manifest. Moved to 3B. Add a model artifact reference once a model has saved parameters.
+
+**Done when** a single command replays a slate and a season report compares both baselines out of sample. A fixed-threshold score measures forecasting quality only.
+
+### Reproduce the 2025 research baseline
+
+```sh
+uv run mlb props replay --history-start 2025-03-18 --start 2025-03-18 --end 2025-09-28 --output /tmp/replay-2025
+```
+
+Choose a new directory per run. The output includes the historical inputs, features, forecast PMFs and scores in separate Parquet files, monthly errors and calibration bins in CSV, and a JSON report. To replay one slate, use the same date for start and end. Pin history explicitly during a backfill. A replay uses the available starter logs and does not verify schedule coverage automatically.
+
+The model adds pitcher and opponent log odds and subtracts the league log odds. It mixes binomial counts over the pitcher's historical BF distribution with three additional starts weighted by the empirical league BF distribution. Both components update daily. No realized BF enters the forecast. The comparison uses the mean K over up to ten prior starts. The two opening-day starters lacked league history and were skipped.
+
+| 2025 research result | Value |
+|---|---:|
+| Forecasts / starts | 4,856 / 4,858 |
+| Paired starts | 4,489 |
+| Mean absolute error, model / trailing | 1.8415 / 1.9167 |
+| Model minus trailing, 95% paired weekly bootstrap interval | −0.119 to −0.042 K |
+| May–September MAE, model / trailing | 1.8237 / 1.8666 |
+| Brier score for 6+ K | 0.2145 |
+| Mean ranked probability score | 1.3108 |
+
+April accounted for 51.5% of total paired error reduction. In the 10–20% forecast bin, 689 starts averaged 15.7% predicted and 24.1% observed. Test prior-season warm starts, a pitcher-only comparison and out-of-fold calibration before interpreting this as an improvement in market pricing. The evaluation is retrospective and uses a hypothetical 5.5 threshold. The next tasks are monthly training folds, reliability plots and a complete revision manifest.
+
+## 3B · Walk-forward evaluation harness
+
+- [x] `mlb props evaluate` in `pipeline/projections/evaluation/compare.py`. Folds are calendar months. A model receives the fold start and may fit parameters only on earlier starts. Daily updating from completed prior days is allowed because it is pregame information.
+- [x] Score every model on the intersection of starts all models forecast. Report forecasts per model so skips are visible.
+- [x] Metrics: ranked probability score (primary), log score, MAE of the mean, Brier for K ≥ 3 through 9, randomized PIT histogram, central 80% coverage, reliability by decile for each threshold, and segments by season, month and prior-start count. Paired weekly-block bootstrap intervals against the baseline for RPS and log score.
+- [x] Manifest with git commit and dirty flag, source hash, input and label hashes, feature version, dates, seed and holdout policy. Forecasts are stored without results.
+- [x] Lock 2026: `replay` and `evaluate` refuse end dates in 2026 unless `--holdout` is passed.
+
+```sh
+uv run mlb props evaluate --history-start 2024-03-01 --start 2025-03-18 --end 2025-09-28 --output <new dir>
+```
+
+A model is a function `(fold_features, logs, fold_start) -> frame of KEY + pmf`. Register it in `MODELS`, or in `DIAGNOSTICS` if it uses information unavailable before the game.
+
+## 3C · Find where the error is
+
+- [x] Diagnostic with realized BF and the baseline rate. It is not a forecast and never enters model selection.
+- [x] Warm start with prior-season history, compared on identical starts.
+- [x] Beta-binomial dispersion fitted inside each fold by maximum likelihood on earlier starts given their realized BF. Accepted as `beta-binomial-v1`, the new baseline for paired intervals.
+- [ ] Make the warm-start history the default reference for later experiments once 2023 and 2024 audits pass.
+
+### 2025 results (history from 2025-03-18 unless noted)
+
+| Model, 4,489 common starts | RPS | Log score | MAE | Brier 6+ | 80% coverage |
+|---|---:|---:|---:|---:|---:|
+| Baseline (empirical BF × binomial) | 1.2951 | −2.2469 | 1.8415 | 0.2155 | 0.823 |
+| Trailing mean as Poisson | 1.3572 | −2.3494 | 1.9167 | 0.2226 | 0.823 |
+| Diagnostic: realized BF | 1.2324 | −2.1994 | 1.7562 | 0.2091 | 0.823 |
+
+- **Workload ceiling.** Knowing BF exactly improves RPS by 0.063 (95% interval −0.076 to −0.048), 4.8%. A real workload model will get a fraction of that. Rate quality is the bigger lever for strikeouts, so 4A precedes 4D. 4D is still required for outs.
+- **Dispersion.** Baseline PIT bins run 584, 429, 447, 387, 411, 416, 433, 393, 425, 564 against 449 expected per bin. Both tails are overfull, so the forecasts are too narrow. The realized-BF diagnostic is also U-shaped (591 and 564), so the missing spread comes from the strikeout rate, not only BF. This is consistent with the underconfident 10–20% bin for 6+ K.
+- **Warm start.** Adding 2024 history improves the baseline on the same 4,489 starts from 1.2951 to 1.2826 RPS. April moves from 1.363 to 1.321 and May from 1.291 to 1.271. Later months change by under 0.005. Over the full warm sample (4,717 starts) the baseline beats trailing Poisson by 0.021 to 0.045 RPS.
+- **Experience.** RPS is worst with one to four prior starts (1.338) and similar for 5–9 and full windows (about 1.28). Shrinkage for small samples matters most there.
+- **Dispersion accepted.** With 2024 history, the fitted concentration is 75 in every fold (cold history: 38 rising to 75). PIT bins become 469, 446, 482, 457, 501, 500, 497, 452, 458, 455 against 472 expected. Against the binomial version on the same starts, RPS improves by 0.0007 to 0.0042 and log score by 0.004 to 0.013. 6+ K forecasts of 10–20% still average 16% against 20% observed.
+- A fitted concentration remains well below infinity even for simulated constant true rates, because the estimated rate is noisy. The term absorbs estimation error as well as real game-to-game variation.
+
+## 4A · Advanced pitcher features
+
+Recompute every feature per start from `pitches` and roll it with the same strictly-prior `_prior` join. Never read the season tables. Each feature group enters the model alone first, then cumulatively.
+
+- [x] Rate model that can take features: `pipeline/projections/models/glm.py`. A ridge-penalized binomial GLM on start-level K out of BF, with the baseline matchup log odds as an offset, fitted by Newton steps in numpy at each fold start. Features are standardized on the training fold. Fewer than 200 training starts keep the baseline rate. The beta-binomial concentration is refit on the GLM's rates. Variants are registered by feature group in `compare.py`, and per-fold coefficients are saved in the report.
+- [ ] Per-feature shrinkage. Fit each rate's prior strength by method of moments on earlier folds instead of the fixed 100 BF. Whiff rate stabilizes much faster than K%.
+- [ ] Exponential weighting by BF instead of a 10-start window. Fit the half-life inside folds.
+- [x] Existing features as a first ablation: reweighting of the shrunk pitcher and opponent rates, then whiff, CSW, four-seam usage and velocity, walk rate, then rest days and home. Results below.
+- [ ] Swinging strike per pitch, alongside the existing whiff per swing and CSW.
+- [ ] Command group: zone rate and chase rate (`zone` 1–9), first-pitch strike rate. Reuse the `arsenal.py` definitions.
+- [ ] Two-strike put-away: strikeouts per two-strike PA.
+- [ ] Velocity delta: four-seam (or primary fastball) velocity in the last start minus the pitcher's trailing baseline. A drop is also an injury and workload signal.
+- [ ] Arsenal: usage by pitch group (fastball, breaking, offspeed) and change versus the trailing baseline. Movement (`pfx_x`, `pfx_z`), extension and release-point spread (`release_pos_x/z` standard deviation) as stuff and consistency proxies.
+- [ ] Handedness: whiff and K rate against LHB and RHB separately, weighted later by the projected lineup's handedness mix.
+
+**Done when** each group has an ablation row in an `evaluate` report on 2024–2025 with paired intervals, and the accepted set is frozen with a feature version.
+
+### First GLM ablation, 2025 with 2024 history (4,717 common starts)
+
+| Model | RPS | Log score | MAE | Paired RPS vs beta-binomial, 95% |
+|---|---:|---:|---:|---|
+| Beta-binomial baseline | 1.2768 | −2.2241 | 1.8207 | |
+| + reweighted pitcher and opponent rates | 1.2707 | −2.2194 | 1.8118 | −0.0097 to −0.0025 |
+| + whiff, CSW, four-seam usage and mph, walk rate | 1.2652 | −2.2156 | 1.8017 | −0.0191 to −0.0047 |
+| + rest days and home | 1.2599 | −2.2116 | 1.7941 | −0.0250 to −0.0097 |
+
+- Coefficients per standard deviation are stable across all seven folds. Whiff (+0.02 to +0.05), CSW (+0.02 to +0.03), four-seam usage (+0.03 to +0.05) and velocity (+0.06) are positive. Walk rate and rest days are near zero. Home is +0.04, possibly a park or home-field effect that 4B park context should absorb.
+- The pitcher and opponent deviations get negative weights (about −0.09 and −0.05 with pitch features). The fixed 100 BF prior under-shrinks once pitch-level skill is present.
+- Pitchers with one to four prior starts get worse (RPS 1.305 against 1.291 for the baseline). Their pitch features are unshrunk. Per-feature shrinkage comes next.
+- 6+ K reliability is now under-forecast at both ends (16.5% against 18.9% in the 10–20% bin, 54% against 58% in the 50–60% bin). This threshold mixes in workload, so check K-per-BF calibration before adjusting.
+- All variants were chosen and compared on 2025. Treat 2025 as validation data from here on, and freeze the selection before touching the holdout.
+
+## 4B · Batter matchup features
+
+- [ ] Projected lineup. Historically, take the first nine distinct batters per team in order of `at_bat_index` from that team's most recent prior game against a starter of the same hand. Report actual-lineup results separately as an upper bound, never as a forecast. Live projected and confirmed lineups come from 0B.
+- [ ] Batter K% against the pitcher's hand, shrunk to league by batter PA.
+- [ ] Pitch-type vulnerability. Batter whiff per swing by pitch group, shrunk. Matchup score = Σ pitcher usage share × batter whiff by group. This captures a 45% slider pitcher facing poor slider hitters.
+- [ ] Weight lineup slots by expected PAs against the starter. Slots 1–3 see the starter more often than 7–9.
+
+**Done when** projected-lineup features improve RPS over 4A on the same folds, with the actual-lineup gap reported.
+
+## 4C · Hierarchical Bayesian PA model
+
+`logit p_ij = α + u_pitcher + v_batter + βᵀX_ij + γ_matchup` with partial pooling across pitchers and batters.
+
+- [ ] Fit on aggregated binomial cells (pitcher × batter-hand × season, then pitcher × batter) rather than one row per PA, to keep PyMC or nutpie fits in minutes. Refit at each fold start.
+- [ ] Propagate posterior uncertainty in p into the count distribution. This should also fix the dispersion gap from 3C.
+- [ ] Benchmark against the 4A/4B GLM and CatBoost on identical folds. Check R-hat, effective sample size and posterior predictive fit before promotion.
+
+## 4D · Workload, removal and joint simulation
+
+- [ ] Trailing empirical outs distribution as the outs baseline, scored in `evaluate`.
+- [ ] Removal hazard after each PA from pitch count, times through the order, score, outs, rest and recent workload. Distinguish game endings from manager removals.
+- [ ] Sequential simulation with PA outcomes from 4B/4C, updating lineup slot, count, outs and runners. Document approximations for substitutions, injuries and unusual endings.
+- [ ] Save joint draws or a seed and model bundle for K, outs, BF and pitches. Check impossible states, convergence across seeds, short-start frequency, marginal calibration and K–outs dependence.
+
+**Done when** the simulator beats both simple baselines on the same folds for each target. Keep the simpler forecast for any target where it does not.
+
+## 4E · Model comparison and ensemble
+
+- [ ] Predeclare the primary score (RPS) and the acceptable calibration change for each experiment.
+- [ ] Linear pool of PMFs with weights fit on earlier folds by log score. Promote only if it beats the best single model.
+- [ ] Freeze the winner, then evaluate 2026 once with `--holdout`.
+
+## 5 · Price offers and settle paper selections
+
+- [ ] Match each immutable forecast to the latest active quote observed by the decision time. Set a configurable maximum quote age. Skip stale, suspended, mismatched or unresolved offers and log why.
+- [ ] Compute win, push and loss probabilities directly from the count distribution. For decimal odds d, expected net units per unit risked equal `p_win × (d − 1) − p_loss`. Fair decimal odds equal `(1 − p_push) / p_win` for positive win probability.
+- [ ] For a market benchmark, normalize reciprocal decimal prices from opposing sides at the same book, line and snapshot. Compare against model probability conditional on no push. Flag one-sided markets.
+- [ ] Freeze eligibility, price selection and paper staking rules before evaluation. Store the observed quote, decision, model version, rule version and reason. Prevent repeated captures from counting as independent selections.
+- [ ] Settle against official results and versioned book rules. Test integer pushes, half lines, scratches, postponements, voids and stat corrections. Keep closing quotes isolated from pregame features.
+- [ ] Report quote coverage, selection count, net units, ROI, drawdown, same-line closing price movement and date-block uncertainty intervals. Show missing closes explicitly.
+
+**Done when** a fixture slate can be replayed from snapshots through settlement with unchanged decisions and totals. A later better quote must never replace the price used for a decision.
+
+## 6 · Deliver the daily workflow
+
+- [ ] Add read-only Litestar routes under `backend/api/` with Pydantic responses and queries in `backend/services/`. Serve the slate, pitcher distribution and evaluation history from persisted runs.
+- [ ] Register Props in `frontend/src/App.tsx`. Show game time, pitcher, market, line, book, quote age, model probability, fair price, expected value and data status. Add pitcher detail and calibration views.
+- [ ] Run the daily sequence through the existing CLI. Refresh inputs, snapshot forecasts, capture decisions, reconcile completed games and publish results. Make retries idempotent. Display stale or missing data instead of silently reusing old forecasts.
+- [ ] Run a prospective paper trial with a frozen model and selection policy. Review missed games, scratches, calibration and returns separately from historical experiments.
+
+**Done when** a user can trace a displayed selection through its forecast, inputs, price and settlement, including on an empty slate or after a failed refresh.
+
+## 7 · More markets
+
+- [ ] Extend to walks and hits allowed, then batter markets and DFS points from the joint simulation. Require independent labels, benchmarks, settlement fixtures and calibration reports for each new target.
+
+## Verification and work log
+
+The commands below use existing project tooling. The `mlb props audit` command is implemented.
+
+- Run `uv run --extra dev pytest` and `uv run --extra dev ruff check pipeline backend tests` for Python changes. Record any unavailable services or pre-existing failures.
+- For frontend changes run `yarn lint` and `yarn build` from `frontend/`. Check populated, empty and stale slates.
+- Keep network-free fixtures in `tests/`. Run live reconciliation separately and record dates, counts and exceptions.
+
+| Date | Step | Evidence and decisions | Next action |
+|---|---|---|---|
+| 2026-12-13 | Planning | Reviewed schema, ingestion, CLI and dependencies. No live audit yet. | Implement 0A with fixtures. |
+| 2026-12-13 | 0A | Six audit tests and Ruff passed. Full suite had 40 passes, 8 failures (leaderboard HTTP 500s and missing SOCKS support), 5 ClickHouse errors. April 2025 audit stopped at localhost:8123 connection refused. | Repeat April with ClickHouse running and schedule access, then audit all seasons before selecting backfills or a holdout. |
+| 2026-12-13 | 0A live retry | Two April 2025 runs returned 389 completed games, no duplicate schedule rows and all three tables unavailable. SHOW TABLES returned no tables in mlb. The temporary audit environment used socksio for proxy support. | Check Docker volumes. Compose previously used clickhouse_data and now uses clickhouse_data_v2. Historical data location remains unknown. |
+| 2026-12-13 | 0A pilot | Initialized schema, loaded 30 teams and verified April 2025 twice with identical JSON. Fixed rain finals. All 55 tests and Ruff passed. | Monitor historical load and audit each season. |
+| 2026-12-13 | Phase 1 sample | 63 tests passed, Ruff clean. All 2,348 starts through June 23 retained. Official labels and play-level reconciliation verified with two missing tracking flags. | Build prior-day features on verified games. Resume the interrupted multi-season load when source access returns. |
+| 2026-12-13 | Historical backfill resumed | Recovered 777861. Verified 1,266 games through June 30 across all four sources with no duplicate pitch keys. All 66 tests and Ruff passed. | Check final log for gaps, then audit each season. |
+| 2026-12-13 | 2025 audit and replay | All 2,429 games present in each source. 712,315 pitches, no duplicate keys, 220 context mismatches, no join inflation. All four totals matched for 4,858 starters. Two runs produced identical inputs, features, forecasts and scores. 73 tests passed and Ruff clean. | Verify prior-season coverage before warm-start comparison. 2024 was in progress at last check. |
+| 2026-12-13 | Session handoff | Previous backfill stopped on an MLB API network restriction. Last local counts showed all 2025 games and partial 2024 coverage (356 games with pitches, 264 with plays and starts). No 2021–2023 or 2026 games were loaded at that check. | Verify the local database and any active writer before resuming. Continue Phase 3 with 2026 held out. |
+| 2026-12-13 | Roadmap | Reordered around modeling: 3B harness, 3C diagnostics, 4A–4E modeling, then pricing and the page. Market capture deferred (see next row). | Build 3B. |
+| 2026-12-13 | 3B and 3C | Added `mlb props evaluate` and the 2026 guard. 76 tests passed and Ruff clean. 2025 evaluation reproduced replay MAE (1.8415 and 1.9167). Realized-BF diagnostic −4.8% RPS, U-shaped PIT, warm start −0.0125 RPS concentrated in April and May. Backfill running (2023 at 1,724 games; 2024–2026 complete). | Fit dispersion in folds, then the 4A GLM vehicle. Audit 2023 and 2024 when the backfill finishes. |
+| 2026-12-13 | Priority | Owner decision: distribution quality before odds. 0B moved to last, with an optional capture trial in the first weeks of the 2027 season. | Continue 3C. |
+| 2026-12-13 | 3C and 4A | Beta-binomial accepted (flat PIT, RPS −0.0007 to −0.0042, concentration 75). Added the fold-fitted GLM rate model and three ablation variants. Full variant RPS 1.2599 against 1.2768, paired −0.025 to −0.0097. 80 tests passed and Ruff clean. | Per-feature shrinkage, then new pitch-level groups (zone and chase, put-away, velocity delta, arsenal, hand splits). |
