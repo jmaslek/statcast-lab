@@ -116,3 +116,36 @@ def test_debut_starts_are_excluded_and_counted(tmp_path):
     assert report["excluded_no_prior_start"] == 1
     forecasts = pl.read_parquet(tmp_path / "d" / "forecasts.parquet")
     assert 77 not in forecasts["pitcher_id"].to_list()
+
+
+def test_mixture_weights_prefers_the_better_component():
+    from pipeline.projections.evaluation.compare import mixture_weights
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    good = rng.uniform(0.2, 0.4, 500)
+    bad = rng.uniform(0.0, 0.05, 500)
+    w = mixture_weights(np.column_stack([good, bad]))
+    assert w.sum() == pytest.approx(1) and w[0] > 0.9
+    assert mixture_weights(np.empty((0, 3))).tolist() == pytest.approx([1 / 3] * 3)
+
+
+def test_blend_uses_only_earlier_folds():
+    from pipeline.projections.evaluation.compare import add_blend
+
+    def fc(model, fold, pk, pmf):
+        return {"game_date": fold, "game_pk": pk, "pitcher_id": 1, "model": model, "fold": fold, "pmf": pmf}
+
+    april, may = date(2025, 4, 1), date(2025, 5, 1)
+    rows = []
+    for pk in range(20):  # April: model a always right (outcome 0), model b always wrong
+        rows += [fc("a", april, pk, [1.0, 0.0]), fc("b", april, pk, [0.0, 1.0])]
+    rows += [fc("a", may, 99, [0.5, 0.5]), fc("b", may, 99, [0.0, 1.0])]
+    forecasts = pl.DataFrame(rows)
+    labels = pl.DataFrame({"game_date": [april] * 20 + [may], "game_pk": list(range(20)) + [99],
+                           "pitcher_id": [1] * 21, "strikeouts": [0] * 20 + [1]})
+    out, weights = add_blend(forecasts, labels, ["a", "b", "missing"], "strikeouts")
+    assert weights[str(april)] == {"a": 0.5, "b": 0.5}  # first fold: no history
+    assert weights[str(may)]["a"] > 0.99  # learned from April only; May's outcome unused
+    blended = out.filter((pl.col("model") == "blend-v1") & (pl.col("game_pk") == 99))["pmf"].item().to_list()
+    assert blended == pytest.approx([0.5, 0.5], abs=0.01) and sum(blended) == pytest.approx(1)

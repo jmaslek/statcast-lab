@@ -299,6 +299,72 @@ def sim_model(events, target, n_draws=2000):
     return model
 
 
+# 4E: linear pool of component distributions. Components are chosen for diversity: the
+# accepted GLM, the best context+stuff candidate (4F/4G), the PA simulation (different workload
+# mechanics) and a simple baseline. Missing components (flags not passed) are skipped.
+BLEND_COMPONENTS = {
+    "strikeouts": ["glm-4b+bf+ramp-v1", "exp-k+context+stuff-v1", "sim-pa-v1", "beta-binomial-v1"],
+    "outs": ["outs-fitted-v3", "sim-pa-v1", "outs-trailing-empirical-v1"],
+}
+BLEND_NAME = "blend-v1"
+
+
+def mixture_weights(probs, iters=500):
+    """EM for linear-pool weights that maximize mean log score.
+
+    probs: (n, m) array, each component's probability of the observed count. Returns weights
+    on the simplex; equal weights when there is no training data.
+    """
+    n, m = probs.shape
+    w = np.full(m, 1 / m)
+    if n == 0:
+        return w
+    p = np.maximum(probs, LOG_FLOOR)
+    for _ in range(iters):
+        r = p * w
+        r /= r.sum(axis=1, keepdims=True)
+        new = r.mean(axis=0)
+        if np.abs(new - w).max() < 1e-9:
+            return new
+        w = new
+    return w
+
+
+def add_blend(forecasts, labels, components, y):
+    """Blend forecasts for each fold with weights fit on earlier folds' forecasts and outcomes only.
+
+    Earlier folds' outcomes are known by each fold's first day, so this is pregame-legal. The
+    first fold of a run uses equal weights; start runs a season early to give the blend history.
+    Returns (forecasts with blend rows appended, {fold: {component: weight}}).
+    """
+    present = [m for m in components if m in set(forecasts["model"])]
+    if len(present) < 2:
+        return forecasts, {}
+    wide = None
+    for i, m in enumerate(present):
+        part = forecasts.filter(pl.col("model") == m).select(*KEY, "fold", pl.col("pmf").alias(f"c{i}"))
+        wide = part if wide is None else wide.join(part, on=[*KEY, "fold"])
+    wide = wide.join(labels.select(*KEY, y), on=KEY, how="left").sort("fold", *KEY)
+
+    def mass(pmf, k):
+        return pmf[k] if k is not None and k < len(pmf) else 0.0
+
+    rows, weights = [], {}
+    for fold in wide["fold"].unique().sort():
+        train = wide.filter((pl.col("fold") < fold) & pl.col(y).is_not_null())
+        probs = np.array([[mass(r[f"c{i}"], r[y]) for i in range(len(present))] for r in train.iter_rows(named=True)])
+        w = mixture_weights(probs.reshape(-1, len(present)))
+        weights[str(fold)] = dict(zip(present, np.round(w, 4).tolist()))
+        for r in wide.filter(pl.col("fold") == fold).iter_rows(named=True):
+            size = max(len(r[f"c{i}"]) for i in range(len(present)))
+            pmf = np.zeros(size)
+            for i in range(len(present)):
+                pmf[: len(r[f"c{i}"])] += w[i] * np.asarray(r[f"c{i}"])
+            rows.append({**{k: r[k] for k in KEY}, "fold": fold, "pmf": pmf.tolist()})
+    blend = pl.DataFrame(rows, schema={**wide.select(*KEY, "fold").schema, "pmf": pl.List(pl.Float64)})
+    return pl.concat([forecasts, blend.with_columns(pl.lit(BLEND_NAME).alias("model"))], how="diagonal_relaxed"), weights
+
+
 TARGETS = {
     "strikeouts": dict(
         column="strikeouts", baseline=BASELINE, thresholds=THRESHOLDS, models=MODELS, diagnostics=DIAGNOSTICS
@@ -343,7 +409,7 @@ def _git_revision():
 
 def evaluate(
     logs, start, end, path, *, diagnostics=True, seed=42, allow_holdout=False, lineup_mode="none",
-    target="strikeouts", extra_models=None,
+    target="strikeouts", extra_models=None, blend=False,
 ):
     """lineup_mode records how pre_ matchup columns in logs were built: none, projected or actual.
     target: strikeouts or outs (outs_recorded)."""
@@ -377,6 +443,11 @@ def evaluate(
     if not forecasts:
         raise ValueError("No model produced forecasts for this range")
     forecasts = pl.concat(forecasts, how="diagonal_relaxed")
+    blend_weights = {}
+    if blend:
+        forecasts, blend_weights = add_blend(forecasts, logs, BLEND_COMPONENTS[target], y)
+        if blend_weights:
+            models = {**models, BLEND_NAME: None}
 
     attempted = {name: forecasts.filter(pl.col("model") == name).height for name in models}
     common = (
@@ -528,6 +599,7 @@ def evaluate(
             for name, model in models.items()
             if hasattr(model, "columns")
         },
+        "blend_weights_by_fold": blend_weights,
         "fitted_concentration_by_fold": {
             str(m): c
             for m, c in forecasts.filter(pl.col("model") == BASELINE)

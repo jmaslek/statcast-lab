@@ -199,8 +199,10 @@ def replay_starts(start, end, output, history_start, holdout):
 @click.option("--context", is_flag=True, help="Add park, umpire and catcher-framing features (experiment 4F).")
 @click.option("--stuff", type=click.Path(exists=True, dir_okay=False),
               help="Per-start stuff sums from `mlb props stuff` (experiment 4G).")
+@click.option("--blend", is_flag=True,
+              help="Add blend-v1: linear pool of component models, weights fit on earlier folds (4E).")
 def evaluate_models(start, end, output, history_start, no_diagnostics, holdout, lineups, target, sim_events,
-                    context, stuff):
+                    context, stuff, blend):
     """Compare strikeout distributions on identical starts with monthly walk-forward folds."""
     from pathlib import Path
 
@@ -241,7 +243,7 @@ def evaluate_models(start, end, output, history_start, no_diagnostics, holdout, 
         report = evaluate(
             logs, start.date(), end.date(), Path(output),
             diagnostics=not no_diagnostics, allow_holdout=holdout, lineup_mode=lineups, target=target,
-            extra_models=extra,
+            extra_models=extra, blend=blend,
         )
     except (ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc

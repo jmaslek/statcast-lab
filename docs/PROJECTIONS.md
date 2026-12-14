@@ -1,6 +1,6 @@
 # Statcast Lab prop system implementation plan
 
-**Current step — 4D done for now; next 4E (model comparison and ensemble) or 0B lineup capture.** Single-market forecasts: strikeouts `glm-4b+bf+ramp-v1` (RPS 1.2402 in 2024, 1.2406 in 2025), outs `outs-fitted-v3`. Joint K–outs questions: the PA simulation `sim-pa-v1`, which matches observed joint frequencies where multiplying marginals understates them by about 25%. Debuts are excluded; a pitcher's first five starts each season are forecast but not bet. 2026 stays locked.
+**Current step — 4E blend done; freeze before the single 2026 scoring.** Strikeout candidate for the holdout: `blend-v1` (linear pool, weights fit on earlier folds), pooled 2024–2025 RPS −0.0043 vs `glm-4b+bf+ramp-v1` (−0.0070 to −0.0018). Outs: `outs-fitted-v3` stays primary (blend ties on RPS but wins log score clearly; owner decision pending). Joint K–outs: `sim-pa-v1`. 2026 has not been scored; owner said not yet.
 
 **Ordering principle** — Build a probabilistic projection engine first. Odds, DFS and simulation consume its distributions. No sportsbook prices are used in training or model selection.
 
@@ -27,7 +27,7 @@ Pick the first unchecked item with its dependencies satisfied. Keep each change 
 | 4B | Batter matchup features with projected lineups | 4A | Frozen as `glm-4b-v1` |
 | 4C | Hierarchical Bayesian PA strikeout model | 4B, with 4D | |
 | 4D | Workload, removal and joint simulation (outs) | 3C | Done: marginals from fitted models, joints from `sim-pa-v1` |
-| 4E | Model comparison and ensemble | 4A–4D | |
+| 4E | Model comparison and ensemble | 4A–4D | Blend built; strikeout blend accepted; holdout not scored |
 | 5 | Fair prices and paper settlement | 0B and 4E | |
 | 6 | Daily Props page and prospective evaluation | 5 | |
 | 7 | Walks, hits and batter markets | Stable 4E | |
@@ -379,9 +379,36 @@ Most of the strikeout ramp-up is in the rate, not the workload. `glm-4b+bf+ramp-
 
 ## 4E · Model comparison and ensemble
 
-- [ ] Predeclare the primary score (RPS) and the acceptable calibration change for each experiment.
-- [ ] Linear pool of PMFs with weights fit on earlier folds by log score. Promote only if it beats the best single model.
-- [ ] Freeze the winner, then evaluate 2026 once with `--holdout`.
+- [x] Primary score is RPS; acceptance needs a pooled 2024–2025 paired RPS interval below zero with calibration (middle-80% hit rate) staying within about 0.02 of nominal.
+- [x] Linear pool of PMFs, `blend-v1` (`compare.add_blend`, `evaluate --blend`). Weights maximize mean log score by EM on earlier folds' out-of-sample forecasts and outcomes only; the first fold of a run uses equal weights. Components: strikeouts `glm-4b+bf+ramp-v1`, `exp-k+context+stuff-v1`, `sim-pa-v1`, `beta-binomial-v1`; outs `outs-fitted-v3`, `sim-pa-v1`, `outs-trailing-empirical-v1`. Run continuously from 2023-03 so 2024–2025 folds have at least a season of blend history:
+
+```sh
+uv run mlb props evaluate --blend --context --stuff <stuff.parquet> --sim-events <events.parquet> \
+  --history-start 2022-03-01 --start 2023-03-01 --end 2025-11-30 --output <dir>
+uv run mlb props evaluate --blend --target outs --sim-events <events.parquet> \
+  --history-start 2022-03-01 --start 2023-03-01 --end 2025-11-30 --output <dir>
+```
+
+- [ ] Freeze, then evaluate 2026 once with `--holdout`. Not yet: owner instruction (2026-12-13). Scoring 2026 needs a stuff model for 2026 trained on 2021–2025 (`mlb props stuff --seasons 2026` is currently refused by design) and the starter PA export extended through 2026.
+
+### Blend results, 2024–2025 starts (9,498), paired against the current model
+
+| Strikeouts | RPS | Log score | Middle-80% | Bias | Paired RPS, 95% | Paired log, 95% |
+|---|---:|---:|---:|---:|---|---|
+| `glm-4b+bf+ramp-v1` (current) | 1.2404 | −2.1964 | 0.810 | +0.05 | | |
+| `exp-k+context+stuff-v1` | 1.2380 | −2.1935 | 0.805 | +0.03 | −0.0058 to +0.0010 | +0.0006 to +0.0053 |
+| `sim-pa-v1` | 1.2416 | −2.2013 | 0.800 | +0.11 | −0.0008 to +0.0032 | −0.0075 to −0.0023 |
+| `blend-v1` | **1.2360** | **−2.1925** | 0.807 | +0.04 | **−0.0070 to −0.0018** | +0.0021 to +0.0057 |
+
+By season, `blend-v1` vs current: 2024 −0.0066 (−0.0103 to −0.0028), 2025 −0.0020 (−0.0054 to +0.0010). Weights barely move after mid-2023: about 0.69–0.74 context+stuff, 0.14–0.16 simulation, 0.08–0.12 current GLM, 0.03–0.05 beta-binomial. The blend is the first use of the 4F/4G candidates that clears the bar; the simulation contributes even though it loses alone.
+
+| Outs | RPS | Log score | Middle-80% | Bias | Paired RPS vs `outs-fitted-v3`, 95% | Paired log, 95% |
+|---|---:|---:|---:|---:|---|---|
+| `outs-fitted-v3` (current) | 1.9834 | −2.5002 | 0.810 | +0.06 | | |
+| `sim-pa-v1` | 2.0011 | −2.4755 | 0.816 | +0.19 | +0.0108 to +0.0244 | +0.0071 to +0.0454 |
+| `blend-v1` | 1.9826 | **−2.4515** | 0.816 | +0.13 | −0.0051 to +0.0034 | **+0.0321 to +0.0683** |
+
+Outs blend weights settle near 0.40 fitted, 0.52 simulation, 0.08 trailing. It ties on RPS, so by the rule `outs-fitted-v3` stays primary. The large log-score gain means the blend's tails are better (relevant for alternate lines); the owner can choose to promote it.
 
 ## Research notes (2026-12-13) and experiments 4F–4G
 
@@ -479,3 +506,4 @@ The commands below use existing project tooling. The `mlb props audit` command i
 | 2026-12-13 | Ramp-up | Per-start indicators for a pitcher's first five starts in the workload model and rate GLM. Outs bias in starts 2–5 down to +0.07 to +0.39; strikeout bias to −0.04 to +0.17. New strikeout model `glm-4b+bf+ramp-v1`. 90 tests passed and Ruff clean. | Removal hazard and joint simulation. |
 | 2026-12-13 | 4D simulation | PA simulation with fold-fitted removal hazard. Workload matches actual percentiles; baserunning outs and double-play-conditional pools fixed an outs-per-BF gap. Ties the K model, loses to fitted outs on RPS, but gets joint K–outs frequencies right where the product of marginals understates them by about 25%. 93 tests passed and Ruff clean. | 4E comparison and ensemble, or 0B lineup capture. |
 | 2026-12-13 | 4F and 4G | Research review recorded in "Research notes". Loaded umpires 2021–2026 (`game_officials`). Park, umpire, framing and pitch-level stuff features built leak-free and tested on 2024–2025. None clears the paired RPS bar; combined context plus stuff improves log score (+0.0006 to +0.0053) and 2024 RPS, flat in 2025. Kept as 4E candidates. 97 tests passed and Ruff clean. | 4E comparison and blend, then freeze and score 2026 once; or 0B lineup and umpire capture. |
+| 2026-12-13 | 4E | Linear-pool blend with EM weights fit on earlier folds; continuous 2023–2025 run. Strikeout `blend-v1` pooled RPS −0.0043 (−0.0070 to −0.0018) vs current, accepted as the holdout candidate. Outs blend ties on RPS, log score +0.032 to +0.068; `outs-fitted-v3` stays primary pending owner choice. 2026 not scored. 99 tests passed and Ruff clean. | Owner: outs choice; then freeze and score 2026 once, or 0B capture. |
