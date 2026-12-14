@@ -709,6 +709,20 @@ ORDER BY (game_pk, is_home)
 """
 
 
+# Umpires per game from MLB box scores. Added for the 4F context experiment (docs/PROJECTIONS.md):
+# the home-plate umpire's zone moves strikeout rates and commercial projections use it.
+GAME_OFFICIALS_DDL = """
+CREATE TABLE IF NOT EXISTS game_officials (
+    game_pk UInt32,
+    official_type LowCardinality(String),
+    official_id UInt32,
+    official_name String,
+    loaded_at DateTime64(6, 'UTC') DEFAULT now64(6)
+) ENGINE = ReplacingMergeTree(loaded_at)
+ORDER BY (game_pk, official_type)
+"""
+
+
 def create_all_tables(client: clickhouse_connect.driver.Client) -> None:
     """Create all tables and materialized views in the database."""
     create_pitches_table(client)
@@ -726,3 +740,4 @@ def create_all_tables(client: clickhouse_connect.driver.Client) -> None:
     create_percentiles_table(client)
     create_plays_tables(client)
     client.command(PITCHER_GAME_LOGS_DDL)
+    client.command(GAME_OFFICIALS_DDL)

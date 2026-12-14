@@ -179,6 +179,7 @@ def rate_glm(*groups, shrink_ratios=False, workload=False):
 
 
 GLM_4A = ("recal", "pitch", "context", "putaway", "arsenal")
+GLM_K = (*GLM_4A, "lineup", "mix", "ramp")  # current strikeout model's groups
 MODELS = {
     "empirical-bf-binomial-v1": baseline,
     "trailing-poisson": trailing_poisson,
@@ -191,7 +192,13 @@ MODELS = {
     "glm-4b-v1": rate_glm(*GLM_4A, "lineup", "mix", shrink_ratios=True),
     # 4D: fitted BF mean with empirical residual shape instead of the pitcher's last ten BF.
     "glm-4b+bf-v3": rate_glm(*GLM_4A, "lineup", "mix", shrink_ratios=True, workload=True),
-    "glm-4b+bf+ramp-v1": rate_glm(*GLM_4A, "lineup", "mix", "ramp", shrink_ratios=True, workload=True),
+    "glm-4b+bf+ramp-v1": rate_glm(*GLM_K, shrink_ratios=True, workload=True),
+    # 4F context experiments (park, umpire, catcher framing); skipped unless evaluate --context.
+    **{
+        f"exp-k+{name}-v1": rate_glm(*GLM_K, *groups, shrink_ratios=True, workload=True)
+        for name, groups in (("park", ["park"]), ("umpire", ["umpire"]), ("framing", ["framing"]),
+                             ("context", ["park", "umpire", "framing"]))
+    },
 }
 DIAGNOSTICS = {"diagnostic-oracle-bf": oracle_bf}
 
@@ -255,6 +262,16 @@ def outs_fitted(features, logs, fold_start):
 OUTS_BASELINE = "outs-trailing-empirical-v1"
 OUTS_MODELS = {OUTS_BASELINE: outs_trailing, "outs-fitted-v3": outs_fitted}
 SIM_RATE_MODEL = "glm-4b+bf+ramp-v1"
+
+
+def stuff_models(with_context=False):
+    """4G experiment variants; added by evaluate --stuff (stuff columns are not pre_ so cannot self-gate)."""
+    models = {"exp-k+stuff-v1": rate_glm(*GLM_K, "stuff", shrink_ratios=True, workload=True)}
+    if with_context:
+        models["exp-k+context+stuff-v1"] = rate_glm(
+            *GLM_K, "park", "umpire", "framing", "stuff", shrink_ratios=True, workload=True
+        )
+    return models
 SIM_CHUNK = 200
 
 

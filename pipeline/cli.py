@@ -96,6 +96,40 @@ def starts(start, end, refresh, events):
             raise click.ClickException("Starter reconciliation has unresolved discrepancies.")
 
 
+@props.command("officials")
+@click.option("--start", required=True, type=click.DateTime(formats=["%Y-%m-%d"]))
+@click.option("--end", required=True, type=click.DateTime(formats=["%Y-%m-%d"]))
+def officials(start, end):
+    """Load umpire assignments from MLB box scores for completed games (skips loaded games)."""
+    from pipeline.ingest.officials import load_officials
+    from pipeline.schema import GAME_OFFICIALS_DDL
+
+    with get_client() as client:
+        client.command(GAME_OFFICIALS_DDL)
+        click.echo(json.dumps(load_officials(client, start.date(), end.date()), indent=2))
+
+
+@props.command("stuff")
+@click.option("--seasons", required=True, help="Comma-separated seasons to score, e.g. 2022,2023,2024,2025.")
+@click.option("--first-season", default=2021, show_default=True, help="Earliest season used for training.")
+@click.option("--output", required=True, type=click.Path(dir_okay=False))
+def stuff_scores(seasons, first_season, output):
+    """Train the pitch-level whiff ("stuff") model per season on earlier seasons only; write per-start sums."""
+    from pathlib import Path
+
+    from pipeline.projections.models.stuff import build
+
+    years = sorted(int(s) for s in seasons.split(","))
+    if years[0] <= first_season or years[-1] >= 2026:
+        raise click.UsageError("Scored seasons must follow first-season and exclude the 2026 holdout.")
+    if Path(output).exists():
+        raise click.ClickException(f"{output} already exists")
+    with get_client() as client:
+        frame, report = build(client, years, first_season)
+    frame.write_parquet(output)
+    click.echo(json.dumps({"starts": frame.height, "seasons": report}, indent=2))
+
+
 @props.command("features")
 @click.option("--start", required=True, type=click.DateTime(formats=["%Y-%m-%d"]))
 @click.option("--end", required=True, type=click.DateTime(formats=["%Y-%m-%d"]))
@@ -162,7 +196,11 @@ def replay_starts(start, end, output, history_start, holdout):
 @click.option("--target", type=click.Choice(["strikeouts", "outs"]), default="strikeouts")
 @click.option("--sim-events", type=click.Path(exists=True, dir_okay=False),
               help="Starter PA export from `mlb props starts --events`; adds the PA simulation model.")
-def evaluate_models(start, end, output, history_start, no_diagnostics, holdout, lineups, target, sim_events):
+@click.option("--context", is_flag=True, help="Add park, umpire and catcher-framing features (experiment 4F).")
+@click.option("--stuff", type=click.Path(exists=True, dir_okay=False),
+              help="Per-start stuff sums from `mlb props stuff` (experiment 4G).")
+def evaluate_models(start, end, output, history_start, no_diagnostics, holdout, lineups, target, sim_events,
+                    context, stuff):
     """Compare strikeout distributions on identical starts with monthly walk-forward folds."""
     from pathlib import Path
 
@@ -179,15 +217,27 @@ def evaluate_models(start, end, output, history_start, no_diagnostics, holdout, 
                 from pipeline.projections.features.matchup import add_matchup_features, load_matchup_inputs
 
                 logs = add_matchup_features(logs, load_matchup_inputs(client, end.date()), lineups)
+            if context:
+                from pipeline.projections.features.context import add_context_features, load_context_inputs
+
+                logs = add_context_features(logs, load_context_inputs(client, end.date()))
+        if stuff:
+            import polars as pl
+
+            logs = logs.join(pl.read_parquet(stuff).drop("season"), on=["game_pk", "pitcher_id"], how="left")
         if history_start:
             logs = logs.filter(logs["game_date"] >= history_start.date())
-        extra = None
+        extra = {}
         if sim_events:
             import polars as pl
 
             from pipeline.projections.evaluation.compare import sim_model
 
-            extra = {"sim-pa-v1": sim_model(pl.read_parquet(sim_events), target)}
+            extra["sim-pa-v1"] = sim_model(pl.read_parquet(sim_events), target)
+        if stuff and target == "strikeouts":
+            from pipeline.projections.evaluation.compare import stuff_models
+
+            extra.update(stuff_models(with_context=context))
         report = evaluate(
             logs, start.date(), end.date(), Path(output),
             diagnostics=not no_diagnostics, allow_holdout=holdout, lineup_mode=lineups, target=target,

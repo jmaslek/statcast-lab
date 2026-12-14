@@ -39,6 +39,9 @@ PITCH_METRICS = [
     "ext_n",
     "release_ss",
     "release_n",
+    # From models.stuff (experiment 4G), joined in by `evaluate --stuff`; null when absent.
+    "stuff_sum",
+    "stuff_n",
 ]
 SWINGS = "('swinging_strike','swinging_strike_blocked','foul','foul_tip','hit_into_play','hit_into_play_no_out','hit_into_play_score')"
 
@@ -211,6 +214,8 @@ def build_features(logs, start, end, *, window=10, team_window=30, prior_bf=100)
             ],
             roll("fb_speed_sum", 1, pitcher).alias("last_fb_speed_sum"),
             roll("pitches_thrown", 1, pitcher).alias("last_pitches"),
+            roll("stuff_sum", 1, pitcher).alias("last_stuff_sum"),
+            roll("stuff_n", 1, pitcher).alias("last_stuff_n"),
             roll("batters_faced", 1, pitcher).alias("last_bf"),
             c("game_pk").cum_count().over("pitcher_id", c("game_date").dt.year()).alias("season_starts_through_last"),
             roll("fb_speed_n", 1, pitcher).alias("last_fb_speed_n"),
@@ -271,6 +276,10 @@ def build_features(logs, start, end, *, window=10, team_window=30, prior_bf=100)
         _rate(c("prior_ff_ivb_sum"), c("prior_ff_ivb_n")).alias("ff_ivb"),
         _rate(c("prior_ext_sum"), c("prior_ext_n")).alias("extension"),
         _rate(c("prior_release_ss"), c("prior_release_n")).sqrt().alias("release_spread"),
+        _rate(c("prior_stuff_sum"), c("prior_stuff_n")).alias("stuff_whiff"),
+        (
+            _rate(c("last_stuff_sum"), c("last_stuff_n")) - _rate(c("prior_stuff_sum"), c("prior_stuff_n"))
+        ).alias("stuff_delta"),
         _rate(c("prior_strikeouts"), c("prior_starts")).alias("mean_k"),
         _rate(c("prior_batters_faced"), c("prior_starts"))
         .fill_null(_rate(c("league_bf"), c("league_starts")))

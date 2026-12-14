@@ -28,6 +28,11 @@ GROUPS = {
     "interaction": ["pre_matchup_interaction"],
     # Early-season K rate runs below the trailing rate; one shift per start, first five.
     "ramp": [f"season_start_{i}" for i in range(5)],
+    # 4F/4G experiments from the 2026-12-13 research review (docs/PROJECTIONS.md "Research notes").
+    "park": ["pre_park_k_dev"],
+    "umpire": ["pre_umpire_k_dev"],
+    "framing": ["pre_catcher_framing"],
+    "stuff": ["stuff_whiff", "stuff_delta"],
 }
 
 
@@ -83,6 +88,7 @@ RATIOS = {
     "fb_mph": (pl.col("prior_fb_speed_sum"), "prior_fb_speed_n"),
     "ff_ivb": (pl.col("prior_ff_ivb_sum"), "prior_ff_ivb_n"),
     "extension": (pl.col("prior_ext_sum"), "prior_ext_n"),
+    "stuff_whiff": (pl.col("prior_stuff_sum"), "prior_stuff_n"),
 }
 PRIOR_WEIGHTS = [0, 50, 100, 200, 400, 800, 1600]  # in denominator units (swings, pitches or BF)
 

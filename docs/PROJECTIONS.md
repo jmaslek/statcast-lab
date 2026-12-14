@@ -383,6 +383,32 @@ Most of the strikeout ramp-up is in the rate, not the workload. `glm-4b+bf+ramp-
 - [ ] Linear pool of PMFs with weights fit on earlier folds by log score. Promote only if it beats the best single model.
 - [ ] Freeze the winner, then evaluate 2026 once with `--holdout`.
 
+## Research notes (2026-12-13) and experiments 4F–4G
+
+A review of published and practitioner work asked whether this approach makes sense and what established alternatives exist. Sources are mostly practitioner blogs plus a few papers, so treat them as directional. The table records why each design choice stands or what it motivated; code comments point here.
+
+| Question | Finding | Consequence |
+|---|---|---|
+| Is K = BF × K/BF with a matchup rate standard? | Sportsbook lines are built as expected BF × lineup K rate, adjusted for park, umpire and handedness ([BettorEdge](https://www.bettoredge.com/post/mlb-strikeout-props-explained)). | Backbone kept. |
+| Is the matchup form right? | Pitcher + batter − league on log odds is log5 / the odds-ratio method; generalized log5 predicts strikeout matchups well on about 1M PAs; small samples need Bayesian shrinkage ([SABR](https://sabr.org/journal/article/matchup-probabilities-in-major-league-baseball/), [Bayesian log5](https://pmc.ncbi.nlm.nih.gov/articles/PMC6192592)). | GLM with offset is a generalized log5 with shrinkage. Consistent with 4B's null interaction. |
+| Is the times-through-order flag in the removal hazard valid? | The hitter advantage grows smoothly, with no jump at the third time through ([Brill, Deshpande & Wyner](https://arxiv.org/abs/2210.06724)), but managers act on the third time through anyway ([SABR](https://sabr.org/journal/article/balancing-starter-and-bullpen-workloads-in-a-seven-game-postseason-series/)). | Keep it in the hazard: it models the manager's decision, not hitter learning. |
+| What do commercial projections add that we lack? | THE BAT X inputs include park, weather, umpire, catcher framing, bullpen and pitch counts ([RotoGrinders](https://rotogrinders.com/the-bat)); its pitcher model is built on a pitch-level stuff model ([FanGraphs](https://blogs.fangraphs.com/introducing-the-bat-x-for-pitchers-and-the-batcast-stuff-model)). Zone size moves K rate (about one K per 100 PA per inch of zone bottom, [CMU](https://www.ml.cmu.edu/research/dap-papers/F16/dap_brodie_adam.pdf)). | Experiments 4F (park, umpire, framing) and 4G (stuff). Bullpen fatigue for the hazard is still open. |
+| Off-the-shelf alternatives? | No mature open-source prop or start simulator; hobby simulators only. NGBoost/LightGBM/CatBoost count objectives are generic benchmarks ([NGBoost](https://arxiv.org/abs/1910.03225)). | Keep the in-house model; a boosted benchmark belongs in 4E. |
+| Are strikeout props beatable? | No rigorous published study; "props are softer than sides" is practitioner opinion only. | Only our own timestamped quotes and closing-line comparison can show an edge (0B, 5). |
+
+### 4F · Park, umpire and catcher framing — `pipeline/projections/features/context.py`
+
+- [x] `game_officials` table and `mlb props officials --start --end` (`pipeline/ingest/officials.py`): umpires from MLB box scores, separate from starter labels. Loaded 2021–2026. Plate assignments are published on game day, so live use must capture them with an observed time (0B).
+- [x] Pregame features, all from strictly earlier dates: park K log-odds vs the home team's road games (3 years), plate umpire K log-odds vs league (2 years), and called strikes above a location-bin expectation per take for the catcher of the pitcher's previous start (1 year; expectations from earlier seasons only). Enabled by `mlb props evaluate --context`; variants `exp-k+park-v1`, `exp-k+umpire-v1`, `exp-k+framing-v1`, `exp-k+context-v1`.
+- [ ] Results below.
+
+### 4G · Pitch-level stuff model — `pipeline/projections/models/stuff.py`
+
+- [x] Whiff-per-swing classifier (scikit-learn HistGradientBoosting) on pitch type, velocity, spin, axis, extension, release, movement and separation from the game's primary fastball; left-handers mirrored; location excluded. The model scoring season Y trains only on seasons before Y. `mlb props stuff --seasons 2022,2023,2024,2025 --output <file>` writes per-start sums; `evaluate --stuff <file>` adds `stuff_whiff` (shrunk rolling mean) and `stuff_delta` (last start minus window), variant `exp-k+stuff-v1`.
+- [x] Pitch-level holdout, each season scored by a model trained on earlier seasons: AUC 0.630–0.633 against 0.598–0.601 for pitch type alone; log loss 0.545–0.551 against 0.552–0.559.
+- [x] Start-level result: not accepted. Coefficients are stable and large (+0.08 per SD for `stuff_whiff`, +0.02 to +0.03 for `stuff_delta`), but paired RPS against `glm-4b+bf+ramp-v1` is −0.0031 to +0.0018 pooled (2024 −0.0013, 2025 −0.0001; log score −0.0003 to +0.0034). Gains concentrate where the research said they would, but none is significant: a pitcher's first five starts of a season −0.0027 (−0.0065 to +0.0013), career starts 1–14 −0.0014, established pitchers after five starts −0.0000. Interpretation: with ten-start windows the outcome rates already capture most of what stuff measures.
+- [ ] Possible follow-ups if revisited: add location (a "Location+" companion), pitch-type-specific stuff matched to the 4B lineup vulnerability, or use stuff to set per-pitcher shrinkage strength.
+
 ## 5 · Price offers and settle paper selections
 
 - [ ] Match each immutable forecast to the latest active quote observed by the decision time. Set a configurable maximum quote age. Skip stale, suspended, mismatched or unresolved offers and log why.
